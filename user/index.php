@@ -1,61 +1,60 @@
 <?php
-session_start();
-if (!isset($_SESSION['mem_id'])) {
-    header("Location: ../login.php");
-    exit();
-}
-if ($_SESSION['mem_status'] != '2' && $_SESSION['mem_status'] != '3') {
-    header("Location: ../login.php");
-    exit();
-}
+require_once __DIR__ . '/../includes/bootstrap.php';
+bms_require_role(['2', '3']);
 
-$menu = "index";
-include('../config/condb.php');
-include('../includes/header.php');
+$menu = 'index';
+include(__DIR__ . '/../includes/header.php');
 
-$mem_id = mysqli_real_escape_string($condb, $_SESSION['mem_id']);
+$mem_id = (string)$_SESSION['mem_id'];
 
-// ข้อมูลสมาชิก (วงเงิน)
-$sql_mem = "SELECT mem_name, mem_common_credit, mem_emergency_credit FROM member WHERE mem_id = '$mem_id'";
-$rs_mem = mysqli_query($condb, $sql_mem);
-$member = mysqli_fetch_assoc($rs_mem);
-if (!$member) {
-    header("Location: ../login.php");
-    exit();
+$member = bms_fetch_one(
+    $condb,
+    'SELECT mem_name, mem_common_credit, mem_emergency_credit, mem_amount_stock FROM member WHERE mem_id = ? LIMIT 1',
+    's',
+    [$mem_id]
+);
+if ($member === null) {
+    bms_destroy_session();
+    bms_redirect('../login.php');
 }
 
-// นับจำนวนคำขอที่ต้องรับรอง
 $pending_guarantee_count = 0;
-$chk_col = @mysqli_query($condb, "SHOW COLUMNS FROM borrow_request LIKE 'guarantor_1_id'");
-if ($chk_col && mysqli_fetch_assoc($chk_col)) {
-    $sql_guar = "SELECT COUNT(*) as c FROM borrow_request 
-                 WHERE br_status = 0 
-                 AND ((guarantor_1_id = '$mem_id' AND guarantor_1_approve = 0) 
-                   OR (guarantor_2_id = '$mem_id' AND guarantor_2_approve = 0))";
-    $rs_guar = mysqli_query($condb, $sql_guar);
-    if ($rs_guar) {
-        $row_guar = mysqli_fetch_assoc($rs_guar);
-        $pending_guarantee_count = (int)$row_guar['c'];
-    }
+if (bms_column_exists($condb, 'borrow_request', 'guarantor_1_id')) {
+    $gRow = bms_fetch_one(
+        $condb,
+        'SELECT COUNT(*) AS c FROM borrow_request
+         WHERE br_status = 0
+           AND ((guarantor_1_id = ? AND guarantor_1_approve = 0)
+             OR (guarantor_2_id = ? AND guarantor_2_approve = 0))',
+        'ss',
+        [$mem_id, $mem_id]
+    );
+    $pending_guarantee_count = (int)($gRow['c'] ?? 0);
 }
 
-// รายการคำขอกู้ของฉัน (ล่าสุด 10 รายการ)
-$sql_br = "SELECT * FROM borrow_request WHERE mem_id = '$mem_id' ORDER BY br_id DESC LIMIT 10";
-$rs_br = mysqli_query($condb, $sql_br);
+$unreadAlerts = bms_fetch_all(
+    $condb,
+    'SELECT ba_id, ba_message, ba_date FROM borrow_alert WHERE mem_id = ? AND ba_read_status = 0 ORDER BY ba_id DESC LIMIT 10',
+    's',
+    [$mem_id]
+);
 
-function getTypeLabel($t) {
-    return $t == 1 ? 'เงินกู้สามัญ' : 'เงินกู้ฉุกเฉิน';
-}
-function getStatusBadge($s) {
-    if ($s == 0) return '<span class="badge bg-warning text-dark">รอพิจารณา</span>';
-    if ($s == 1) return '<span class="badge bg-success">อนุมัติ</span>';
-    if ($s == 2) return '<span class="badge bg-danger">ไม่อนุมัติ</span>';
-    return '-';
-}
+$recentRequests = bms_fetch_all(
+    $condb,
+    'SELECT br.*,
+            (SELECT COUNT(*) FROM borrowing b WHERE b.br_id = br.br_id) AS _bw_cnt,
+            (SELECT COUNT(*) FROM borrowing b WHERE b.br_id = br.br_id AND b.bw_status = 0) AS _bw_unpaid
+     FROM borrow_request br
+     WHERE br.mem_id = ?
+     ORDER BY br.br_id DESC
+     LIMIT 10',
+    's',
+    [$mem_id]
+);
 ?>
 
 <section class="content">
-  <div class="container-fluid py-4">
+  <div class="container-fluid py-2">
     <?php if (!empty($_GET['save_ok'])): ?>
     <div class="alert alert-success alert-dismissible fade show" role="alert">
       <i class="fas fa-check-circle me-2"></i> บันทึกคำขอกู้เรียบร้อย รอการรับรองจากผู้ค้ำและพิจารณาจากแอดมิน
@@ -69,8 +68,31 @@ function getStatusBadge($s) {
     </div>
     <?php endif; ?>
 
+    <?php if (!empty($unreadAlerts)): ?>
+    <div class="card border-warning shadow-sm mb-4">
+      <div class="card-header bg-warning bg-opacity-25 d-flex justify-content-between align-items-center">
+        <span class="fw-bold text-dark"><i class="fas fa-bell me-2 text-warning"></i> การแจ้งเตือนใหม่ (<?php echo count($unreadAlerts); ?> รายการ)</span>
+        <form action="member_db.php" method="POST" class="m-0">
+          <?php echo bms_csrf_field(); ?>
+          <input type="hidden" name="member" value="read_alerts">
+          <button type="submit" class="btn btn-sm btn-outline-dark">
+            <i class="fas fa-check-double me-1"></i> รับทราบทั้งหมด
+          </button>
+        </form>
+      </div>
+      <ul class="list-group list-group-flush">
+        <?php foreach ($unreadAlerts as $al): ?>
+        <li class="list-group-item d-flex flex-column flex-sm-row justify-content-between align-items-sm-center gap-1 small">
+          <span><?php echo e($al['ba_message']); ?></span>
+          <span class="text-muted text-nowrap ms-sm-2"><?php echo e(date('d/m/Y H:i', strtotime((string)$al['ba_date']))); ?></span>
+        </li>
+        <?php endforeach; ?>
+      </ul>
+    </div>
+    <?php endif; ?>
+
     <div class="row g-3 mb-4">
-      <div class="col-md-6 col-xl-3">
+      <div class="col-12 col-sm-6 col-xl-3">
         <div class="card border-0 shadow-sm h-100">
           <div class="card-body d-flex align-items-center">
             <div class="flex-shrink-0 bg-primary bg-opacity-10 rounded-3 p-3 me-3">
@@ -83,7 +105,7 @@ function getStatusBadge($s) {
           </div>
         </div>
       </div>
-      <div class="col-md-6 col-xl-3">
+      <div class="col-12 col-sm-6 col-xl-3">
         <div class="card border-0 shadow-sm h-100">
           <div class="card-body d-flex align-items-center">
             <div class="flex-shrink-0 bg-danger bg-opacity-10 rounded-3 p-3 me-3">
@@ -96,7 +118,7 @@ function getStatusBadge($s) {
           </div>
         </div>
       </div>
-      <div class="col-md-6 col-xl-3">
+      <div class="col-12 col-sm-6 col-xl-3">
         <a href="borrow.php" class="text-decoration-none">
           <div class="card border-0 shadow-sm h-100 border-primary border-2 hover-shadow">
             <div class="card-body d-flex align-items-center justify-content-center text-center">
@@ -109,9 +131,9 @@ function getStatusBadge($s) {
           </div>
         </a>
       </div>
-      <div class="col-md-6 col-xl-3">
+      <div class="col-12 col-sm-6 col-xl-3">
         <a href="guarantor.php" class="text-decoration-none">
-          <div class="card border-0 shadow-sm h-100">
+          <div class="card border-0 shadow-sm h-100 hover-shadow">
             <div class="card-body d-flex align-items-center justify-content-center text-center">
               <div>
                 <i class="fas fa-user-check text-info fa-3x mb-2"></i>
@@ -135,37 +157,40 @@ function getStatusBadge($s) {
         <a href="history.php" class="btn btn-sm btn-outline-primary">ดูทั้งหมด</a>
       </div>
       <div class="card-body p-0">
-        <?php if (mysqli_num_rows($rs_br) > 0): ?>
+        <?php if (!empty($recentRequests)): ?>
         <div class="table-responsive">
           <table class="table table-hover align-middle mb-0">
             <thead class="table-light">
               <tr>
-                <th class="text-center">เลขที่คำขอกู้</th>
-                <th>ประเภท</th>
-                <th class="text-end">ยอดกู้ (บาท)</th>
-                <th class="text-center">งวดผ่อน (เดือน)</th>
-                <th class="text-center">ผู้ค้ำประกัน</th>
-                <th class="text-center">สถานะ</th>
-                <th class="text-center">วันที่ยื่น</th>
+                <th class="text-center text-nowrap">เลขที่คำขอกู้</th>
+                <th class="text-nowrap">ประเภท</th>
+                <th class="text-end text-nowrap">ยอดกู้ (บาท)</th>
+                <th class="text-center text-nowrap">งวดผ่อน (เดือน)</th>
+                <th class="text-center text-nowrap">ผู้ค้ำประกัน</th>
+                <th class="text-center text-nowrap">สถานะ</th>
+                <th class="text-center text-nowrap">วันที่ยื่น</th>
               </tr>
             </thead>
             <tbody>
-              <?php while ($row = mysqli_fetch_assoc($rs_br)): 
-                $g1 = array_key_exists('guarantor_1_approve', $row) ? (int)$row['guarantor_1_approve'] : -1;
-                $g2 = array_key_exists('guarantor_2_approve', $row) ? (int)$row['guarantor_2_approve'] : -1;
-                $g1txt = $g1 === 0 ? 'รอยืนยัน' : ($g1 === 1 ? 'อนุมัติ' : ($g1 === 2 ? 'ไม่อนุมัติ' : '-'));
-                $g2txt = $g2 === 0 ? 'รอยืนยัน' : ($g2 === 1 ? 'อนุมัติ' : ($g2 === 2 ? 'ไม่อนุมัติ' : '-'));
-              ?>
+              <?php foreach ($recentRequests as $row): ?>
               <tr>
-                <td class="text-center"><?php echo (int)$row['br_id']; ?></td>
-                <td><?php echo getTypeLabel($row['br_type']); ?></td>
-                <td class="text-end fw-bold"><?php echo number_format($row['br_amount']); ?></td>
-                <td class="text-center"><?php echo (int)$row['br_months_pay']; ?></td>
-                <td class="text-center small"><?php echo $g1txt; ?> / <?php echo $g2txt; ?></td>
-                <td class="text-center"><?php echo getStatusBadge($row['br_status']); ?></td>
-                <td class="text-center"><?php echo date('d/m/Y', strtotime($row['br_date_request'])); ?></td>
+                <td class="text-center text-nowrap"><?php echo (int)$row['br_id']; ?></td>
+                <td class="text-nowrap"><?php echo e(bms_loan_type_name($row['br_type'])); ?></td>
+                <td class="text-end fw-bold text-nowrap"><?php echo number_format((float)$row['br_amount']); ?></td>
+                <td class="text-center text-nowrap"><?php echo (int)$row['br_months_pay']; ?></td>
+                <td class="text-center small text-nowrap">
+                  <?php if ((int)$row['guarantee_type'] === 2): ?>
+                    <span class="badge bg-info text-dark">ใช้หุ้นค้ำ</span>
+                  <?php else: ?>
+                    <?php echo bms_guarantor_status_badge($row['guarantor_1_approve'] ?? null); ?>
+                    /
+                    <?php echo bms_guarantor_status_badge($row['guarantor_2_approve'] ?? null); ?>
+                  <?php endif; ?>
+                </td>
+                <td class="text-center text-nowrap"><?php echo bms_request_status_badge($row); ?></td>
+                <td class="text-center text-nowrap"><?php echo e(date('d/m/Y', strtotime((string)$row['br_date_request']))); ?></td>
               </tr>
-              <?php endwhile; ?>
+              <?php endforeach; ?>
             </tbody>
           </table>
         </div>
@@ -181,4 +206,4 @@ function getStatusBadge($s) {
   </div>
 </section>
 
-<?php include('../includes/footer.php'); ?>
+<?php include(__DIR__ . '/../includes/footer.php'); ?>

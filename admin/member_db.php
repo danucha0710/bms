@@ -1,53 +1,59 @@
-<?php 
-include('../config/condb.php'); // ตรวจสอบ path ไฟล์เชื่อมต่อให้ถูกต้อง
+<?php
+require_once __DIR__ . '/../includes/bootstrap.php';
+require_once __DIR__ . '/../config/condb.php';
 
-// รับค่า mode การทำงาน
-$member = isset($_POST['member']) ? $_POST['member'] : (isset($_GET['member']) ? $_GET['member'] : '');
+bms_require_role(['0', '1']);
+bms_require_csrf('list_mem.php');
 
-// =========================================================
-// 1. เพิ่มสมาชิกใหม่ (ADD)
-// =========================================================
-if ($member == "add"){
-    // ดึงค่าวงเงินเริ่มต้นจากระบบ (แยกครู/เจ้าหน้าที่) และช่วงเงินออมหุ้น/เดือน
-    $query_sys = "SELECT st_max_amount_common_teacher, st_max_amount_common_officer, st_max_amount_emergency, st_min_stock_savings, st_max_stock_savings FROM `system` WHERE st_id = 1";
-    $result_sys = mysqli_query($condb, $query_sys);
-    $row_sys = mysqli_fetch_array($result_sys, MYSQLI_ASSOC);
+$action = (string)($_POST['member'] ?? '');
 
-    // รับค่าจากฟอร์ม
-    $mem_status = mysqli_real_escape_string($condb, $_POST["mem_status"]);
-    $mem_name   = mysqli_real_escape_string($condb, $_POST["mem_name"]);
-    $mem_id     = mysqli_real_escape_string($condb, $_POST["mem_id"]); // เลขบัตร
-    $mem_username = mysqli_real_escape_string($condb, $_POST["mem_username"]); // คอลัมน์ใหม่
-    $mem_phone    = mysqli_real_escape_string($condb, $_POST["mem_phone"]);
-    $mem_address  = mysqli_real_escape_string($condb, $_POST["mem_address"]);
-    
-    // การเข้ารหัสแบบใหม่ (Password Hashing)
-    $password_raw = !empty($_POST["mem_password"]) ? $_POST["mem_password"] : $_POST["mem_phone"]; 
+if ($action === 'add') {
+    $mem_status   = trim((string)($_POST['mem_status'] ?? ''));
+    $mem_username = trim((string)($_POST['mem_username'] ?? ''));
+    $mem_name     = trim((string)($_POST['mem_name'] ?? ''));
+    $mem_id       = trim((string)($_POST['mem_id'] ?? ''));
+    $mem_phone    = trim((string)($_POST['mem_phone'] ?? ''));
+    $mem_address  = trim((string)($_POST['mem_address'] ?? ''));
+    $password_raw = (string)($_POST['mem_password'] ?? '');
+
+    if (!in_array($mem_status, ['0', '1', '2', '3'], true)) {
+        bms_redirect('list_mem.php?error=invalid');
+    }
+    if (!bms_is_admin() && $mem_status === '0') {
+        bms_redirect('list_mem.php?error=forbidden');
+    }
+    if (
+        !preg_match('/^\d{13}$/', $mem_id)
+        || !preg_match('/^\d{10}$/', $mem_phone)
+        || $mem_username === '' || mb_strlen($mem_username) > 20
+        || $mem_name === '' || mb_strlen($mem_name) > 80
+    ) {
+        bms_redirect('list_mem.php?error=invalid');
+    }
+
+    if ($password_raw === '') {
+        $password_raw = $mem_phone;
+    }
     $mem_password = password_hash($password_raw, PASSWORD_DEFAULT);
 
-    // วงเงินกู้ตามสถานะ: Admin(0) และ พนักงานคีย์ข้อมูล(1) = 0; ครู(2)/เจ้าหน้าที่(3) = อิงจากตั้งค่าระบบ
-    if ($mem_status == '0' || $mem_status == '1') {
-        $mem_common_credit = 0;
-        $mem_emergency_credit = 0;
-    } elseif ($mem_status == '2') {
-        $mem_common_credit = isset($row_sys['st_max_amount_common_teacher']) ? (int)$row_sys['st_max_amount_common_teacher'] : 0;
-        $mem_emergency_credit = isset($row_sys['st_max_amount_emergency']) ? (int)$row_sys['st_max_amount_emergency'] : 0;
-    } elseif ($mem_status == '3') {
-        $mem_common_credit = isset($row_sys['st_max_amount_common_officer']) ? (int)$row_sys['st_max_amount_common_officer'] : 0;
-        $mem_emergency_credit = isset($row_sys['st_max_amount_emergency']) ? (int)$row_sys['st_max_amount_emergency'] : 0;
+    $sys = bms_get_system_config($condb);
+    if ($mem_status === '2') {
+        $mem_common_credit    = (int)$sys['st_max_amount_common_teacher'];
+        $mem_emergency_credit = (int)$sys['st_max_amount_emergency'];
+    } elseif ($mem_status === '3') {
+        $mem_common_credit    = (int)$sys['st_max_amount_common_officer'];
+        $mem_emergency_credit = (int)$sys['st_max_amount_emergency'];
     } else {
-        $mem_common_credit = 0;
+        $mem_common_credit    = 0;
         $mem_emergency_credit = 0;
     }
 
-    // เงินออมหุ้น/เดือน
-    $min_stock = isset($row_sys['st_min_stock_savings']) ? (int)$row_sys['st_min_stock_savings'] : 0;
-    $max_stock = isset($row_sys['st_max_stock_savings']) ? (int)$row_sys['st_max_stock_savings'] : 0;
-    if ($mem_status == '0' || $mem_status == '1') {
-        // ผู้ดูแลระบบ และ พนักงานคีย์ข้อมูล: เงินออมหุ้น/เดือน ต้องเป็น 0
+    $min_stock = (int)$sys['st_min_stock_savings'];
+    $max_stock = (int)$sys['st_max_stock_savings'];
+    if ($mem_status === '0' || $mem_status === '1') {
         $mem_stock_savings = 0;
     } else {
-        $mem_stock_savings = isset($_POST["mem_stock_savings"]) ? (int)$_POST["mem_stock_savings"] : 0;
+        $mem_stock_savings = (int)($_POST['mem_stock_savings'] ?? 0);
         if ($mem_stock_savings < $min_stock) {
             $mem_stock_savings = $min_stock;
         }
@@ -59,68 +65,101 @@ if ($member == "add"){
         }
     }
 
-    $mem_register_date    = date("Y-m-d H:i:s");
-
-    // ตรวจสอบข้อมูลซ้ำ (ID หรือ Username)
-    $check = "SELECT mem_id FROM member WHERE mem_id = '$mem_id' OR mem_username = '$mem_username'";
-    $result_check = mysqli_query($condb, $check);
-    
-    if(mysqli_num_rows($result_check) > 0){
-        mysqli_close($condb);
-        echo "<script>window.location = 'list_mem.php?error=duplicate';</script>";
-        exit();
-    } else {
-        $sql = "INSERT INTO member (
-            mem_id, mem_username, mem_name, mem_address, mem_phone, 
-            mem_status, mem_password, mem_stock_savings, mem_common_credit, mem_emergency_credit, mem_register_date
-        ) VALUES (
-            '$mem_id', '$mem_username', '$mem_name', '$mem_address', '$mem_phone', 
-            $mem_status, '$mem_password', $mem_stock_savings, $mem_common_credit, $mem_emergency_credit, '$mem_register_date'
-        )";
-        $result = mysqli_query($condb, $sql) or die (mysqli_error($condb));
+    $dup = bms_fetch_one(
+        $condb,
+        'SELECT mem_id FROM member WHERE mem_id = ? OR mem_username = ? LIMIT 1',
+        'ss',
+        [$mem_id, $mem_username]
+    );
+    if ($dup !== null) {
+        bms_redirect('list_mem.php?error=duplicate');
     }
 
-    if($result){
-        Header("Location: list_mem.php?mem_add=1");
-    } else {
-        Header("Location: list_mem.php?error=1");
-    }
+    $mem_register_date = date('Y-m-d H:i:s');
+    $mem_status_int    = (int)$mem_status;
+    $mem_amount_stock  = 0;
+
+    bms_execute(
+        $condb,
+        'INSERT INTO member (
+            mem_id, mem_username, mem_name, mem_address, mem_phone,
+            mem_status, mem_password, mem_amount_stock, mem_stock_savings,
+            mem_common_credit, mem_emergency_credit, mem_register_date
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'sssssisiiiis',
+        [
+            $mem_id,
+            $mem_username,
+            $mem_name,
+            $mem_address,
+            $mem_phone,
+            $mem_status_int,
+            $mem_password,
+            $mem_amount_stock,
+            $mem_stock_savings,
+            $mem_common_credit,
+            $mem_emergency_credit,
+            $mem_register_date,
+        ]
+    );
+
+    bms_log($condb, (string)$_SESSION['mem_id'], 'เพิ่มสมาชิกใหม่: ' . $mem_id . ' (' . $mem_name . ')');
+    bms_redirect('list_mem.php?mem_add=1');
 }
 
-// =========================================================
-// 2. แก้ไขสมาชิก (EDIT - โดย Admin)
-// =========================================================
-elseif ($member == "edit"){
-    $mem_id_old = mysqli_real_escape_string($condb, $_POST["mem_id_old"]);
-    $q_cur = mysqli_query($condb, "SELECT mem_status, mem_amount_stock, mem_common_credit, mem_emergency_credit FROM member WHERE mem_id = '$mem_id_old' LIMIT 1");
-    $row_cur = $q_cur ? mysqli_fetch_assoc($q_cur) : null;
-    if (!$row_cur) {
-        Header("Location: list_mem.php?error=1");
-        exit;
-    }
-    $mem_status = mysqli_real_escape_string($condb, $row_cur['mem_status']);
-    $common_credit = (int) $row_cur['mem_common_credit'];
-    $emergency_credit = (int) $row_cur['mem_emergency_credit'];
-    $mem_amount_stock = (int) $row_cur['mem_amount_stock'];
-    if ($mem_amount_stock < 0) {
-        $mem_amount_stock = 0;
+if ($action === 'edit') {
+    $mem_id_old   = trim((string)($_POST['mem_id_old'] ?? ''));
+    $mem_username = trim((string)($_POST['mem_username'] ?? ''));
+    $mem_name     = trim((string)($_POST['mem_name'] ?? ''));
+    $mem_phone    = trim((string)($_POST['mem_phone'] ?? ''));
+    $mem_address  = trim((string)($_POST['mem_address'] ?? ''));
+    $new_pass     = (string)($_POST['mem_password_new'] ?? '');
+
+    if ($mem_id_old === '') {
+        bms_redirect('list_mem.php?error=invalid');
     }
 
-    $mem_username = mysqli_real_escape_string($condb, $_POST["mem_username"]);
-    $mem_name   = mysqli_real_escape_string($condb, $_POST["mem_name"]);
-    $mem_phone  = mysqli_real_escape_string($condb, $_POST["mem_phone"]);
-    $mem_address = mysqli_real_escape_string($condb, $_POST["mem_address"]);
+    $row_cur = bms_fetch_one(
+        $condb,
+        'SELECT mem_status FROM member WHERE mem_id = ? LIMIT 1',
+        's',
+        [$mem_id_old]
+    );
+    if ($row_cur === null) {
+        bms_redirect('list_mem.php?error=1');
+    }
 
-    $rs_sys = mysqli_query($condb, "SELECT st_max_amount_common_teacher, st_max_amount_common_officer, st_max_amount_emergency, st_min_stock_savings, st_max_stock_savings FROM `system` WHERE st_id = 1");
-    $row_sys = $rs_sys ? mysqli_fetch_assoc($rs_sys) : null;
-    $min_stock = isset($row_sys['st_min_stock_savings']) ? (int)$row_sys['st_min_stock_savings'] : 0;
-    $max_stock = isset($row_sys['st_max_stock_savings']) ? (int)$row_sys['st_max_stock_savings'] : 0;
+    $cur_status = (string)$row_cur['mem_status'];
+    if (!bms_is_admin() && $cur_status === '0') {
+        bms_redirect('list_mem.php?error=forbidden');
+    }
 
-    // เงินออมหุ้น/เดือน: แอดมิน/คีย์ข้อมูล = 0; ครู/เจ้าหน้าที่ รับค่าจากฟอร์ม (จำกัดตามตั้งค่า)
-    if ($row_cur['mem_status'] == '0' || $row_cur['mem_status'] == '1') {
+    if (
+        !preg_match('/^\d{10}$/', $mem_phone)
+        || $mem_username === '' || mb_strlen($mem_username) > 20
+        || $mem_name === '' || mb_strlen($mem_name) > 80
+    ) {
+        bms_redirect('list_mem.php?error=invalid');
+    }
+
+    $dup = bms_fetch_one(
+        $condb,
+        'SELECT mem_id FROM member WHERE mem_username = ? AND mem_id != ? LIMIT 1',
+        'ss',
+        [$mem_username, $mem_id_old]
+    );
+    if ($dup !== null) {
+        bms_redirect('list_mem.php?error=duplicate');
+    }
+
+    $sys       = bms_get_system_config($condb);
+    $min_stock = (int)$sys['st_min_stock_savings'];
+    $max_stock = (int)$sys['st_max_stock_savings'];
+
+    if ($cur_status === '0' || $cur_status === '1') {
         $mem_stock_savings = 0;
     } else {
-        $mem_stock_savings = isset($_POST["mem_stock_savings"]) ? (int)$_POST["mem_stock_savings"] : 0;
+        $mem_stock_savings = (int)($_POST['mem_stock_savings'] ?? 0);
         if ($mem_stock_savings < $min_stock) {
             $mem_stock_savings = $min_stock;
         }
@@ -132,112 +171,130 @@ elseif ($member == "edit"){
         }
     }
 
-    // จัดการรหัสผ่านแบบใหม่
-    $password_update = "";
-    if(!empty($_POST["mem_password_new"])) {
-        $mem_password_new = password_hash($_POST["mem_password_new"], PASSWORD_DEFAULT);
-        $password_update = ", mem_password='$mem_password_new'";
-    }
-
-    $sql = "UPDATE member SET 
-            mem_username='$mem_username',
-            mem_status='$mem_status',
-            mem_name='$mem_name', 
-            mem_phone='$mem_phone',
-            mem_address='$mem_address',
-            mem_stock_savings='$mem_stock_savings',
-            mem_amount_stock='$mem_amount_stock',
-            mem_common_credit='$common_credit',
-            mem_emergency_credit='$emergency_credit'
-            $password_update
-            WHERE mem_id='$mem_id_old'";
-
-    $result = mysqli_query($condb, $sql) or die (mysqli_error($condb));
-
-    if($result){
-        Header("Location: list_mem.php?mem_edit=1");
+    if ($new_pass !== '') {
+        $mem_password_new = password_hash($new_pass, PASSWORD_DEFAULT);
+        bms_execute(
+            $condb,
+            'UPDATE member SET mem_username = ?, mem_name = ?, mem_phone = ?, mem_address = ?, mem_stock_savings = ?, mem_password = ? WHERE mem_id = ?',
+            'ssssiss',
+            [$mem_username, $mem_name, $mem_phone, $mem_address, $mem_stock_savings, $mem_password_new, $mem_id_old]
+        );
     } else {
-        Header("Location: list_mem.php?error=1");
+        bms_execute(
+            $condb,
+            'UPDATE member SET mem_username = ?, mem_name = ?, mem_phone = ?, mem_address = ?, mem_stock_savings = ? WHERE mem_id = ?',
+            'ssssis',
+            [$mem_username, $mem_name, $mem_phone, $mem_address, $mem_stock_savings, $mem_id_old]
+        );
     }
+
+    if ($mem_id_old === (string)$_SESSION['mem_id']) {
+        $_SESSION['mem_name'] = $mem_name;
+    }
+
+    bms_log($condb, (string)$_SESSION['mem_id'], 'แก้ไขข้อมูลสมาชิก: ' . $mem_id_old . ' (' . $mem_name . ')');
+    bms_redirect('list_mem.php?mem_edit=1');
 }
 
-// =========================================================
-// 3. แก้ไขโปรไฟล์ตัวเอง (EDIT PROFILE) - แบบบังคับ Login ใหม่เมื่อข้อมูลสำคัญเปลี่ยน
-// =========================================================
-elseif($member == "edit_profile"){ 
-    $mem_id       = mysqli_real_escape_string($condb, $_POST["mem_id"]);
-    $mem_username = mysqli_real_escape_string($condb, $_POST["mem_username"]);
-    $mem_name     = mysqli_real_escape_string($condb, $_POST["mem_name"]);
-    $mem_phone    = mysqli_real_escape_string($condb, $_POST["mem_phone"]);
-    $mem_address  = mysqli_real_escape_string($condb, $_POST["mem_address"]);
+if ($action === 'edit_profile') {
+    $mem_id       = (string)$_SESSION['mem_id'];
+    $mem_username = trim((string)($_POST['mem_username'] ?? ''));
+    $mem_name     = trim((string)($_POST['mem_name'] ?? ''));
+    $mem_phone    = trim((string)($_POST['mem_phone'] ?? ''));
+    $mem_address  = trim((string)($_POST['mem_address'] ?? ''));
+    $new_pass     = (string)($_POST['mem_password_new'] ?? '');
 
-    // ดึงข้อมูลเดิมมาเช็คก่อนว่ามีการเปลี่ยน Username หรือไม่
-    $sql_old = "SELECT mem_username FROM member WHERE mem_id = '$mem_id'";
-    $rs_old = mysqli_query($condb, $sql_old);
-    $row_old = mysqli_fetch_assoc($rs_old);
-
-    // เช็คว่ามีการกรอกรหัสผ่านใหม่มาไหม
-    $is_password_changed = !empty($_POST["mem_password_new"]);
-    // เช็คว่า Username เปลี่ยนจากเดิมไหม
-    $is_username_changed = ($mem_username != $row_old['mem_username']);
-
-    // --- ตรวจสอบ Username ซ้ำ ---
-    $check_user = "SELECT mem_id FROM member WHERE mem_username = '$mem_username' AND mem_id != '$mem_id'";
-    $result_user = mysqli_query($condb, $check_user);
-    if(mysqli_num_rows($result_user) > 0){
-        echo "<script>alert('Username นี้มีผู้อื่นใช้แล้ว'); window.history.back();</script>";
-        exit();
+    if (
+        !preg_match('/^\d{10}$/', $mem_phone)
+        || $mem_username === '' || mb_strlen($mem_username) > 20
+        || $mem_name === '' || mb_strlen($mem_name) > 80
+    ) {
+        bms_redirect('index.php?error=invalid');
     }
 
-    $password_update = "";
-    if($is_password_changed) {
-        $mem_password_new = password_hash($_POST["mem_password_new"], PASSWORD_DEFAULT);
-        $password_update = ", mem_password='$mem_password_new'";
+    $row_old = bms_fetch_one($condb, 'SELECT mem_username FROM member WHERE mem_id = ? LIMIT 1', 's', [$mem_id]);
+    if ($row_old === null) {
+        bms_redirect('index.php?error=1');
     }
 
-    $sql = "UPDATE member SET 
-            mem_username='$mem_username',
-            mem_name='$mem_name',   
-            mem_phone='$mem_phone',
-            mem_address='$mem_address'
-            $password_update
-            WHERE mem_id='$mem_id'";
-
-    $result = mysqli_query($condb, $sql);
-
-    if($result){
-        // --- กรณีที่ต้องให้ Login ใหม่ ---
-        if($is_password_changed || $is_username_changed) {
-            session_destroy(); // ทำลาย Session ทั้งหมด
-            echo "<script>";
-            echo "alert('ข้อมูลสำคัญมีการเปลี่ยนแปลง กรุณาเข้าสู่ระบบใหม่อีกครั้ง');";
-            echo "window.location = '../login.php';"; // ดีดกลับหน้า Login
-            echo "</script>";
-            exit();
-        } else {
-            // กรณีเปลี่ยนแค่ข้อมูลทั่วไป
-            $_SESSION['mem_name'] = $mem_name;
-            Header("Location: index.php?mem_editp=1");
-            exit();
-        }
+    $dup = bms_fetch_one(
+        $condb,
+        'SELECT mem_id FROM member WHERE mem_username = ? AND mem_id != ? LIMIT 1',
+        'ss',
+        [$mem_username, $mem_id]
+    );
+    if ($dup !== null) {
+        bms_redirect('index.php?error=duplicate');
     }
-}
 
-// =========================================================
-// 4. ลบสมาชิก (DELETE)
-// =========================================================
-elseif($member == "del"){
-    $mem_id = mysqli_real_escape_string($condb, $_GET["mem_id"]);
-    
-    $sql = "DELETE FROM member WHERE mem_id='$mem_id'";
-    $result = mysqli_query($condb, $sql) or die (mysqli_error($condb));   
-    
-    if($result){
-        Header("Location: list_mem.php?mem_del=1");
+    $is_password_changed = ($new_pass !== '');
+    $is_username_changed = ($mem_username !== (string)$row_old['mem_username']);
+
+    if ($is_password_changed) {
+        $mem_password_new = password_hash($new_pass, PASSWORD_DEFAULT);
+        bms_execute(
+            $condb,
+            'UPDATE member SET mem_username = ?, mem_name = ?, mem_phone = ?, mem_address = ?, mem_password = ? WHERE mem_id = ?',
+            'ssssss',
+            [$mem_username, $mem_name, $mem_phone, $mem_address, $mem_password_new, $mem_id]
+        );
     } else {
-        Header("Location: list_mem.php?error=1");
+        bms_execute(
+            $condb,
+            'UPDATE member SET mem_username = ?, mem_name = ?, mem_phone = ?, mem_address = ? WHERE mem_id = ?',
+            'sssss',
+            [$mem_username, $mem_name, $mem_phone, $mem_address, $mem_id]
+        );
     }
+
+    bms_log($condb, $mem_id, 'แก้ไขข้อมูลส่วนตัว');
+
+    if ($is_password_changed || $is_username_changed) {
+        bms_destroy_session();
+        bms_redirect('../login.php?relogin=1');
+    }
+
+    $_SESSION['mem_name'] = $mem_name;
+    bms_redirect('index.php?mem_editp=1');
 }
 
-mysqli_close($condb);
-?>
+if ($action === 'del') {
+    if (!bms_is_admin()) {
+        bms_redirect('list_mem.php?error=forbidden');
+    }
+
+    $mem_id = trim((string)($_POST['mem_id'] ?? ''));
+    if ($mem_id === '') {
+        bms_redirect('list_mem.php?error=invalid');
+    }
+    if ($mem_id === (string)$_SESSION['mem_id']) {
+        bms_redirect('list_mem.php?error=self_delete');
+    }
+
+    $hasReq = bms_fetch_one(
+        $condb,
+        'SELECT br_id FROM borrow_request WHERE mem_id = ? OR guarantor_1_id = ? OR guarantor_2_id = ? LIMIT 1',
+        'sss',
+        [$mem_id, $mem_id, $mem_id]
+    );
+    $hasBw = bms_fetch_one(
+        $condb,
+        'SELECT bw_id FROM borrowing WHERE mem_id = ? LIMIT 1',
+        's',
+        [$mem_id]
+    );
+
+    if ($hasReq !== null || $hasBw !== null) {
+        bms_redirect('list_mem.php?error=has_loans');
+    }
+
+    $affected = bms_execute($condb, 'DELETE FROM member WHERE mem_id = ? LIMIT 1', 's', [$mem_id]);
+    if ($affected > 0) {
+        bms_log($condb, (string)$_SESSION['mem_id'], 'ลบสมาชิก: ' . $mem_id);
+        bms_redirect('list_mem.php?mem_del=1');
+    }
+
+    bms_redirect('list_mem.php?error=1');
+}
+
+bms_redirect('list_mem.php');

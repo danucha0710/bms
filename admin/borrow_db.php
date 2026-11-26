@@ -1,500 +1,394 @@
-<?php 
-session_start();
-ob_start(); // กันข้อความ/error แว็บก่อน redirect
+<?php
+require_once __DIR__ . '/../includes/bootstrap.php';
+require_once __DIR__ . '/../config/condb.php';
 
-// ตรวจสอบสิทธิ์ Admin
-if (!isset($_SESSION['mem_id']) || $_SESSION['mem_status'] != '0') {
-    header("Location: ../login.php");
-    exit();
+bms_require_role(['0', '1']);
+bms_require_csrf('borrow_request.php');
+
+$borrow = (string)($_POST['borrow'] ?? '');
+$actor  = (string)$_SESSION['mem_id'];
+
+if ($borrow === 'add') {
+    $mem_id         = trim((string)($_POST['mem_id'] ?? ''));
+    $br_type        = (int)($_POST['br_type'] ?? 0);
+    $guarantee_type = (int)($_POST['guarantee_type'] ?? 0);
+    $br_details     = trim((string)($_POST['br_details'] ?? ''));
+    $br_is_reset    = (int)($_POST['br_is_reset'] ?? 0);
+    $br_reset_br_id = (int)($_POST['br_reset_br_id'] ?? 0);
+
+    if ($br_type === 1) {
+        $br_amount     = (float)($_POST['br_amount_common'] ?? 0);
+        $br_months_pay = (int)($_POST['br_months_pay_common'] ?? 0);
+    } else {
+        $br_amount     = (float)($_POST['br_amount_emergency'] ?? 0);
+        $br_months_pay = (int)($_POST['br_months_pay_emergency'] ?? 0);
+    }
+
+    $sys = bms_get_system_config($condb);
+    $br_interest_rate = isset($_POST['br_interest_rate']) && $_POST['br_interest_rate'] !== ''
+        ? (float)$_POST['br_interest_rate']
+        : (float)$sys['st_interest'];
+
+    if (
+        $mem_id === ''
+        || !in_array($br_type, [1, 2], true)
+        || !in_array($guarantee_type, [1, 2], true)
+        || $br_details === ''
+        || $br_amount <= 0
+        || $br_months_pay <= 0
+        || $br_interest_rate < 0
+        || $br_interest_rate > 100
+    ) {
+        bms_redirect('borrow_request.php?error=invalid');
+    }
+
+    $borrower = bms_fetch_one(
+        $condb,
+        'SELECT mem_id, mem_name, mem_status, mem_amount_stock FROM member WHERE mem_id = ? AND mem_status IN (2, 3) LIMIT 1',
+        's',
+        [$mem_id]
+    );
+    if ($borrower === null) {
+        bms_redirect('borrow_request.php?error=invalid');
+    }
+
+    $maxCredit = bms_get_max_credit($sys, $borrower['mem_status'], $br_type);
+    $maxMonths = ($br_type === 1) ? max(1, (int)$sys['st_max_months_common']) : max(1, (int)$sys['st_max_months_emergency']);
+    if ($br_amount > $maxCredit || $br_months_pay > $maxMonths) {
+        bms_redirect('borrow_request.php?error=invalid');
+    }
+
+    if ($br_is_reset === 0) {
+        $activeRow = bms_fetch_one(
+            $condb,
+            'SELECT r.br_id
+             FROM borrow_request r
+             INNER JOIN borrowing b ON r.br_id = b.br_id
+             WHERE r.mem_id = ? AND r.br_type = ? AND r.br_status = 1 AND b.bw_status = 0
+             LIMIT 1',
+            'si',
+            [$mem_id, $br_type]
+        );
+        if ($activeRow !== null) {
+            bms_redirect('borrow_request.php?error=active_loan');
+        }
+    } else {
+        if ($br_reset_br_id <= 0) {
+            bms_redirect('borrow_request.php?error=invalid_reset');
+        }
+        $oldRow = bms_fetch_one(
+            $condb,
+            'SELECT r.br_id, r.br_amount, r.br_months_pay,
+                    (SELECT COUNT(*) FROM borrowing b2 WHERE b2.br_id = r.br_id AND b2.bw_status = 0) AS ucnt
+             FROM borrow_request r
+             WHERE r.br_id = ? AND r.mem_id = ? AND r.br_type = ? AND r.br_status = 1
+             LIMIT 1',
+            'isi',
+            [$br_reset_br_id, $mem_id, $br_type]
+        );
+        $ucnt = $oldRow ? (int)$oldRow['ucnt'] : 0;
+        if ($oldRow === null || $ucnt < 1) {
+            bms_redirect('borrow_request.php?error=invalid_reset');
+        }
+        $mpa               = max(1, (int)$oldRow['br_months_pay']);
+        $remainingPrincipal = (int)round(((float)$oldRow['br_amount'] / (float)$mpa) * (float)$ucnt);
+        if ($br_amount <= $remainingPrincipal) {
+            bms_redirect('borrow_request.php?error=invalid');
+        }
+    }
+
+    $guarantor_1_id = null;
+    $guarantor_2_id = null;
+    $g_active       = (int)$sys['st_guarantor_active'];
+    $g_app_val      = ($g_active === 0) ? 1 : 0;
+
+    if ($guarantee_type === 1) {
+        $guarantor_1_id = trim((string)($_POST['guarantor_1_id'] ?? ''));
+        $guarantor_2_id = trim((string)($_POST['guarantor_2_id'] ?? ''));
+        if (
+            $guarantor_1_id === '' || $guarantor_2_id === ''
+            || $guarantor_1_id === $guarantor_2_id
+            || $guarantor_1_id === $mem_id || $guarantor_2_id === $mem_id
+        ) {
+            bms_redirect('borrow_request.php?error=invalid');
+        }
+        $g1Exists = bms_fetch_one($condb, 'SELECT mem_id FROM member WHERE mem_id = ? AND mem_status IN (2, 3) LIMIT 1', 's', [$guarantor_1_id]);
+        $g2Exists = bms_fetch_one($condb, 'SELECT mem_id FROM member WHERE mem_id = ? AND mem_status IN (2, 3) LIMIT 1', 's', [$guarantor_2_id]);
+        if ($g1Exists === null || $g2Exists === null) {
+            bms_redirect('borrow_request.php?error=invalid');
+        }
+    } else {
+        $memStock = (int)$borrower['mem_amount_stock'];
+        if ($memStock <= 0 || $br_amount > $memStock) {
+            bms_redirect('borrow_request.php?error=low_stock');
+        }
+    }
+
+    $dateNow        = date('Y-m-d H:i:s');
+    $hasResetCols   = bms_column_exists($condb, 'borrow_request', 'br_is_reset') && bms_column_exists($condb, 'borrow_request', 'br_reset_br_id');
+    $approveDateVal = bms_column_is_nullable($condb, 'borrow_request', 'br_date_approve') ? null : $dateNow;
+
+    $cols   = [];
+    $types  = '';
+    $params = [];
+    $addField = function (string $col, string $type, $val) use (&$cols, &$types, &$params): void {
+        $cols[]   = $col;
+        $types   .= $type;
+        $params[] = $val;
+    };
+
+    $addField('mem_id', 's', $mem_id);
+    $addField('br_type', 'i', $br_type);
+    $addField('br_amount', 'i', (int)round($br_amount));
+    $addField('br_months_pay', 'i', $br_months_pay);
+    $addField('guarantee_type', 'i', $guarantee_type);
+    if ($guarantee_type === 1) {
+        $addField('guarantor_1_id', 's', $guarantor_1_id);
+        $addField('guarantor_2_id', 's', $guarantor_2_id);
+        $addField('guarantor_1_approve', 'i', $g_app_val);
+        $addField('guarantor_2_approve', 'i', $g_app_val);
+    }
+    $addField('br_details', 's', $br_details);
+    $addField('br_respond', 's', '');
+    $addField('br_status', 'i', 0);
+    $addField('br_approve_by', 's', '');
+    $addField('br_interest_rate', 'd', $br_interest_rate);
+    $addField('br_date_request', 's', $dateNow);
+    $addField('br_date_approve', 's', $approveDateVal);
+
+    if ($hasResetCols && $br_is_reset === 1 && $br_reset_br_id > 0) {
+        $addField('br_is_reset', 'i', 0);
+        $addField('br_reset_br_id', 'i', $br_reset_br_id);
+    }
+
+    $placeholders = implode(', ', array_fill(0, count($cols), '?'));
+    $sqlInsert    = 'INSERT INTO borrow_request (' . implode(', ', $cols) . ') VALUES (' . $placeholders . ')';
+
+    mysqli_begin_transaction($condb);
+    try {
+        $stmt = bms_query($condb, $sqlInsert, $types, $params);
+        $brIdNew = (int)$condb->insert_id;
+        $stmt->close();
+
+        if ($guarantee_type === 1 && $g_active === 1 && $brIdNew > 0) {
+            $alertMsg = "คุณถูกระบุเป็นผู้ค้ำประกันคำขอกู้เลขที่ {$brIdNew} กรุณาเข้าสู่ระบบเพื่อยืนยันการค้ำประกัน";
+            bms_execute($condb, 'INSERT INTO borrow_alert (mem_id, ba_message, ba_date, ba_read_status) VALUES (?, ?, ?, 0)', 'sss', [$guarantor_1_id, $alertMsg, $dateNow]);
+            bms_execute($condb, 'INSERT INTO borrow_alert (mem_id, ba_message, ba_date, ba_read_status) VALUES (?, ?, ?, 0)', 'sss', [$guarantor_2_id, $alertMsg, $dateNow]);
+        }
+
+        bms_log($condb, $actor, 'สร้างคำขอกู้เลขที่ #' . $brIdNew . ' ให้สมาชิก ' . $mem_id . ' จำนวน ' . number_format($br_amount) . ' บาท');
+        mysqli_commit($condb);
+    } catch (Throwable $e) {
+        mysqli_rollback($condb);
+        error_log('Admin add borrow request error: ' . $e->getMessage());
+        bms_redirect('borrow_request.php?error=1');
+    }
+
+    bms_redirect('borrow_request.php?save_ok=1');
 }
 
-include('../config/condb.php');
- //echo "<pre>";
- //print_r($_POST);
- //echo "</pre>";
- //exit();
+if ($borrow === 'approve') {
+    if (!bms_is_admin()) {
+        bms_redirect('borrow_request.php?error=forbidden');
+    }
 
-$borrow = isset($_POST['borrow']) ? $_POST['borrow'] : '';
-if ($borrow == "add"){
-	$mem_id = mysqli_real_escape_string($condb,$_POST["mem_id"]);
-	$br_type = mysqli_real_escape_string($condb,$_POST["br_type"]);
-	if(!empty($_POST["br_amount_common"])) {
-		$br_amount = mysqli_real_escape_string($condb,$_POST["br_amount_common"]);
-	}
-	if(!empty($_POST["br_amount_emergency"])) {
-		$br_amount= mysqli_real_escape_string($condb,$_POST["br_amount_emergency"]);
-	}
-	if(!empty($_POST["br_months_pay_common"])) {
-		$br_months_pay = mysqli_real_escape_string($condb,$_POST["br_months_pay_common"]);
-	}
-	if(!empty($_POST["br_months_pay_emergency"])) {
-		$br_months_pay = mysqli_real_escape_string($condb,$_POST["br_months_pay_emergency"]);
-	}
-	$guarantee_type = mysqli_real_escape_string($condb,$_POST["guarantee_type"]);
-	// ไม่ใช้ guarantor_1 / guarantor_2 ในระบบอีกต่อไป เก็บว่างไว้เพื่อให้โครงสร้างตารางเดิมทำงานได้
-	$guarantor_1 = '';
-	$guarantor_2 = '';
-	$guarantor_1_id = isset($_POST["guarantor_1_id"]) ? mysqli_real_escape_string($condb,$_POST["guarantor_1_id"]) : '';
-	$guarantor_2_id = isset($_POST["guarantor_2_id"]) ? mysqli_real_escape_string($condb,$_POST["guarantor_2_id"]) : '';
-	$br_details = mysqli_real_escape_string($condb,$_POST["br_details"]);
-	$date = date("Y-m-d H:i:s");
-	$br_interest_rate = isset($_POST["br_interest_rate"]) && $_POST["br_interest_rate"] !== '' ? (float)$_POST["br_interest_rate"] : 0;
-	$br_is_reset = isset($_POST["br_is_reset"]) ? (int)$_POST["br_is_reset"] : 0;
-	$br_reset_br_id = isset($_POST["br_reset_br_id"]) ? (int)$_POST["br_reset_br_id"] : 0;
+    $br_id     = (int)($_POST['br_id'] ?? 0);
+    $br_status = (int)($_POST['br_status'] ?? 0);
 
-	$br_type_int = isset($_POST["br_type"]) ? (int)$_POST["br_type"] : 0;
+    if ($br_id <= 0 || !in_array($br_status, [1, 2], true)) {
+        bms_redirect('borrow_request.php?error=invalid');
+    }
 
-	if ($br_is_reset == 0) {
-		$sql_chk = "SELECT r.br_id
-					FROM borrow_request r
-					INNER JOIN borrowing b ON r.br_id = b.br_id
-					WHERE r.mem_id = '$mem_id' AND r.br_type = $br_type
-					  AND r.br_status = 1 AND b.bw_status = 0
-					LIMIT 1";
-		$rs_chk = mysqli_query($condb, $sql_chk);
-		if ($rs_chk && mysqli_fetch_assoc($rs_chk)) {
-			mysqli_close($condb);
-			ob_end_clean();
-			echo "<script type='text/javascript'>alert('ไม่สามารถเพิ่มคำขอได้ เนื่องจากมีสัญญากู้ประเภทนี้ที่ยังค้างชำระและไม่ได้เลือก กู้เพิ่ม'); window.location='borrow_request.php';</script>";
-			exit();
-		}
-	} else {
-		if ($br_reset_br_id <= 0) {
-			mysqli_close($condb);
-			ob_end_clean();
-			echo "<script type='text/javascript'>alert('ข้อมูลสัญญาเดิมไม่ถูกต้อง'); window.location='borrow_request.php';</script>";
-			exit();
-		}
-		$sql_vfy = "SELECT r.br_id
-					FROM borrow_request r
-					INNER JOIN borrowing b ON r.br_id = b.br_id
-					WHERE r.br_id = $br_reset_br_id AND r.mem_id = '$mem_id'
-					  AND r.br_type = $br_type_int
-					  AND r.br_status = 1 AND b.bw_status = 0
-					LIMIT 1";
-		$rs_vfy = mysqli_query($condb, $sql_vfy);
-		if (!$rs_vfy || !mysqli_fetch_assoc($rs_vfy)) {
-			mysqli_close($condb);
-			ob_end_clean();
-			echo "<script type='text/javascript'>alert('ไม่พบสัญญากู้เดิมที่ค้างชำระ หรือประเภทเงินกู้ไม่ตรงกับสัญญา'); window.location='borrow_request.php';</script>";
-			exit();
-		}
-	}
+    $sys     = bms_get_system_config($condb, true);
+    $dateNow = date('Y-m-d H:i:s');
 
-	// ตรวจสอบว่าคอลัมน์ reset มีอยู่ในตารางหรือไม่
-	$has_reset_col = false;
-	$cr_rst = @mysqli_query($condb, "SHOW COLUMNS FROM borrow_request LIKE 'br_is_reset'");
-	if ($cr_rst && mysqli_fetch_assoc($cr_rst)) $has_reset_col = true;
-	$reset_cols = '';
-	$reset_vals = '';
-	// คำขอใหม่: br_is_reset=0, br_reset_br_id=เลขสัญญาเดิม (สัญญาเดิมจะถูกตั้ง br_is_reset=1 เมื่อ admin อนุมัติคำขอใหม่ — ดู borrow=approve)
-	if ($has_reset_col && $br_is_reset == 1 && $br_reset_br_id > 0) {
-		$oid = (int) $br_reset_br_id;
-		$reset_cols = ', br_is_reset, br_reset_br_id';
-		$reset_vals = ", 0, $oid";
-	}
+    mysqli_begin_transaction($condb);
+    try {
+        $row = bms_fetch_one(
+            $condb,
+            'SELECT br.*, m.mem_status, m.mem_amount_stock, m.mem_common_credit, m.mem_emergency_credit
+             FROM borrow_request br
+             INNER JOIN member m ON br.mem_id = m.mem_id
+             WHERE br.br_id = ?
+             FOR UPDATE',
+            'i',
+            [$br_id]
+        );
 
-	// Type casting สำหรับตัวเลขเพื่อป้องกัน SQL Injection
-	$br_type = (int)$br_type;
-	$br_amount = (float)$br_amount;
-	$br_months_pay = (int)$br_months_pay;
-	$guarantee_type = (int)$guarantee_type;
+        if ($row === null) {
+            mysqli_rollback($condb);
+            bms_redirect('borrow_request.php?error=invalid');
+        }
+        if ((int)$row['br_status'] !== 0) {
+            mysqli_rollback($condb);
+            bms_redirect('borrow_request.php?error=already');
+        }
 
-	if ($br_is_reset == 1 && $br_reset_br_id > 0) {
-		$rid = (int)$br_reset_br_id;
-		$q_rem = "SELECT r.br_id, r.br_amount, r.br_months_pay,
-			(SELECT COUNT(*) FROM borrowing b2 WHERE b2.br_id = r.br_id AND b2.bw_status = 0) AS ucnt
-			FROM borrow_request r
-			WHERE r.br_id = $rid AND r.mem_id = '$mem_id' AND r.br_type = $br_type AND r.br_status = 1
-			LIMIT 1";
-		$rs_rem = mysqli_query($condb, $q_rem);
-		$row_rem = $rs_rem ? mysqli_fetch_assoc($rs_rem) : null;
-		$ucnt = $row_rem ? (int)$row_rem['ucnt'] : 0;
-		if (!$row_rem || $ucnt < 1) {
-			mysqli_close($condb);
-			ob_end_clean();
-			echo "<script type='text/javascript'>alert('ไม่พบงวดค้างชำระของสัญญาเดิม'); window.location='borrow_request.php';</script>";
-			exit();
-		}
-		$mpa = (int)$row_rem['br_months_pay'] > 0 ? (int)$row_rem['br_months_pay'] : 1;
-		$remaining_p = (int)round(((float)$row_rem['br_amount'] / (float)$mpa) * (float)$ucnt);
-		if ($br_amount <= (float)$remaining_p) {
-			mysqli_close($condb);
-			ob_end_clean();
-			echo "<script type='text/javascript'>alert('วงเงินกู้ใหม่ต้องมากกว่ายอดหนี้คงเหลือเดิม (ประมาณ " . number_format($remaining_p) . " บาท)'); window.location='borrow_request.php';</script>";
-			exit();
-		}
-	}
+        $borrowerId = (string)$row['mem_id'];
+        $memStatus  = (int)$row['mem_status'];
+        $brType     = (int)$row['br_type'];
+        $gType      = (int)$row['guarantee_type'];
 
-	if ($guarantee_type === 1 && $guarantor_1_id !== '' && $guarantor_2_id !== '' && $guarantor_1_id === $guarantor_2_id) {
-		mysqli_close($condb);
-		ob_end_clean();
-		echo "<script type='text/javascript'>alert('ผู้ค้ำคนที่ 1 และผู้ค้ำคนที่ 2 ต้องไม่เป็นบุคคลเดียวกัน'); window.location='borrow_request.php';</script>";
-		exit();
-	}
-	
-	if($guarantee_type == 1) {
-		// ตรวจสอบการตั้งค่าเปิด/ปิดอนุมัติผู้ค้ำ
-		$sys_guar_q = mysqli_query($condb, "SELECT st_guarantor_active FROM system WHERE st_id=1");
-		$sys_guar = mysqli_fetch_assoc($sys_guar_q);
-		$g_active = isset($sys_guar['st_guarantor_active']) ? (int)$sys_guar['st_guarantor_active'] : 1;
-		
-		// ถ้าปิดรับรองผู้ค้ำ ให้ถือว่าอนุมัติอัตโนมัติ
-		$g_app_val = ($g_active === 0) ? 1 : 0;
+        if ($br_status === 1) {
+            $approvedAmount = (float)($_POST['br_amount'] ?? $row['br_amount']);
+            $approvedMonths = (int)($_POST['br_months_pay'] ?? $row['br_months_pay']);
+            $approvedRate   = isset($_POST['br_interest_rate']) && $_POST['br_interest_rate'] !== ''
+                ? (float)$_POST['br_interest_rate']
+                : (float)$row['br_interest_rate'];
 
-		// ใช้ผู้ค้ำประกันแบบบุคคล: ใช้ mem_id ผู้ค้ำผ่าน guarantor_1_id / guarantor_2_id และแจ้งไปยังผู้ค้ำให้ยืนยัน
-		$sql = "INSERT INTO borrow_request(
-		mem_id,
-		br_type,
-		br_amount,
-		br_months_pay,
-		guarantee_type,
-		guarantor_1_id,
-		guarantor_2_id,
-		guarantor_1_approve,
-		guarantor_2_approve,
-		br_details,
-		br_interest_rate,
-		br_date_request$reset_cols)
-		VALUES(
-		'$mem_id',
-		$br_type,
-		$br_amount,
-		$br_months_pay,
-		$guarantee_type,
-		" . ($guarantor_1_id ? "'$guarantor_1_id'" : "NULL") . ",
-		" . ($guarantor_2_id ? "'$guarantor_2_id'" : "NULL") . ",
-		$g_app_val,
-		$g_app_val,
-		'$br_details',
-		$br_interest_rate,
-		'$date'$reset_vals)";
-		$result = mysqli_query($condb, $sql) or die ("Error in query: $sql " . mysqli_error($condb). "<br>$sql");
-		$br_id_new = $result ? (int) mysqli_insert_id($condb) : 0;
+            $maxCredit = bms_get_max_credit($sys, $memStatus, $brType);
+            $maxMonths = ($brType === 1) ? max(1, (int)$sys['st_max_months_common']) : max(1, (int)$sys['st_max_months_emergency']);
 
-		// ถ้าบันทึกสำเร็จและระบบเปิดรับรองอยู่ ให้สร้างการแจ้งเตือนให้ผู้ค้ำทั้ง 2 คน
-		if ($result && $g_active === 1) {
-			$alert_date = date("Y-m-d H:i:s");
-			$alert_msg = "คุณถูกระบุเป็นผู้ค้ำประกันคำขอกู้เลขที่ $br_id_new กรุณาเข้าสู่ระบบเพื่อยืนยันการค้ำประกัน";
+            if (
+                $approvedAmount <= 0
+                || $approvedAmount > $maxCredit
+                || $approvedMonths < 1
+                || $approvedMonths > $maxMonths
+                || $approvedRate < 0
+                || $approvedRate > 100
+            ) {
+                mysqli_rollback($condb);
+                bms_redirect('approve.php?br_id=' . $br_id . '&error=invalid');
+            }
 
-			if ($guarantor_1_id) {
-				$msg1 = mysqli_real_escape_string($condb, $alert_msg);
-				$mem1 = mysqli_real_escape_string($condb, $guarantor_1_id);
-				mysqli_query($condb, "INSERT INTO borrow_alert (mem_id, ba_message, ba_date, ba_read_status) VALUES ('$mem1', '$msg1', '$alert_date', 0)");
-			}
-			if ($guarantor_2_id) {
-				$msg2 = mysqli_real_escape_string($condb, $alert_msg);
-				$mem2 = mysqli_real_escape_string($condb, $guarantor_2_id);
-				mysqli_query($condb, "INSERT INTO borrow_alert (mem_id, ba_message, ba_date, ba_read_status) VALUES ('$mem2', '$msg2', '$alert_date', 0)");
-			}
-		}
-	}
-	elseif($guarantee_type == 2) {
-		$sql = "INSERT INTO borrow_request(
-		mem_id,
-		br_type,
-		br_amount,
-		br_months_pay,
-		guarantee_type,
-		br_details,
-		br_interest_rate,
-		br_date_request$reset_cols)
-		VALUES(
-		'$mem_id',
-		$br_type,
-		$br_amount,
-		$br_months_pay,
-		$guarantee_type,
-		'$br_details',
-		$br_interest_rate,
-		'$date'$reset_vals)";
-		$result = mysqli_query($condb, $sql) or die ("Error in query: $sql " . mysqli_error($condb). "<br>$sql");
-	}
+            if ($gType === 1) {
+                $gActive   = (int)$sys['st_guarantor_active'];
+                $g1Approve = (int)($row['guarantor_1_approve'] ?? 0);
+                $g2Approve = (int)($row['guarantor_2_approve'] ?? 0);
+                if ($gActive !== 0 && !($g1Approve === 1 && $g2Approve === 1)) {
+                    mysqli_rollback($condb);
+                    bms_redirect('approve.php?br_id=' . $br_id . '&error=guarantor_wait');
+                }
+            } elseif ($gType === 2) {
+                $memStock = (int)$row['mem_amount_stock'];
+                if ($memStock <= 0 || $memStock < $approvedAmount) {
+                    mysqli_rollback($condb);
+                    bms_redirect('approve.php?br_id=' . $br_id . '&error=low_stock');
+                }
+            } else {
+                mysqli_rollback($condb);
+                bms_redirect('approve.php?br_id=' . $br_id . '&error=invalid');
+            }
 
-	if($result){
-		mysqli_close($condb);
-		ob_end_clean();
-		echo "<script type='text/javascript'>";
-		echo "window.location = 'borrow_request.php'; ";
-		echo "</script>";
-		exit;
-	}
-	else{
-		mysqli_close($condb);
-		ob_end_clean();
-		echo "<script type='text/javascript'>";
-		echo "window.location = 'borrow_db.php'; ";
-		echo "</script>";
-		exit;
-	}
-}
-elseif ($borrow == "approve"){
-	$br_id = mysqli_real_escape_string($condb,$_POST["br_id"]);
-	$br_amount = mysqli_real_escape_string($condb,$_POST["br_amount"]);
-	$br_months_pay = mysqli_real_escape_string($condb,$_POST["br_months_pay"]);
-	$br_status = mysqli_real_escape_string($condb,$_POST["br_status"]);
-	$br_approve_by = isset($_POST["br_approve_by"]) ? mysqli_real_escape_string($condb, $_POST["br_approve_by"]) : (isset($_POST["by_id"]) ? mysqli_real_escape_string($condb, $_POST["by_id"]) : '');
-	$st_dateline = mysqli_real_escape_string($condb,$_POST["st_dateline"]);
-	$mem_id = mysqli_real_escape_string($condb,$_POST["mem_id"]);
+            $updated = bms_execute(
+                $condb,
+                'UPDATE borrow_request
+                 SET br_amount = ?, br_months_pay = ?, br_status = 1, br_approve_by = ?, br_interest_rate = ?, br_date_approve = ?
+                 WHERE br_id = ? AND br_status = 0',
+                'iisdsi',
+                [(int)round($approvedAmount), $approvedMonths, $actor, $approvedRate, $dateNow, $br_id]
+            );
+            if ($updated !== 1) {
+                throw new RuntimeException('Failed to update borrow_request status.');
+            }
 
-	if(!empty($_POST["br_interest_rate"])) {
-		$br_interest_rate = mysqli_real_escape_string($condb,$_POST["br_interest_rate"]);
-	}
-	$br_respond = isset($_POST["br_respond"]) ? mysqli_real_escape_string($condb, $_POST["br_respond"]) : '';
-	$date = date("Y-m-d H:i:s");
+            if ($memStatus === 2 || $memStatus === 3) {
+                $schedule = bms_calculate_installments(
+                    $approvedAmount,
+                    $approvedMonths,
+                    $approvedRate,
+                    $brType,
+                    $memStatus,
+                    $sys,
+                    $dateNow
+                );
+                foreach ($schedule as $inst) {
+                    bms_execute(
+                        $condb,
+                        'INSERT INTO borrowing (br_id, mem_id, bw_amount, bw_round, bw_date_pay, bw_status) VALUES (?, ?, ?, ?, ?, 0)',
+                        'isiss',
+                        [$br_id, $borrowerId, $inst['amount'], $inst['round'], $inst['date_pay']]
+                    );
+                }
+            }
 
-	if($br_status == 1) {
-		// Type casting เพื่อป้องกัน SQL Injection สำหรับตัวเลข
-		$br_id = (int)$br_id;
-		$br_amount = (float)$br_amount;
-		$br_months_pay = (int)$br_months_pay;
-		$br_status = (int)$br_status;
-		$br_interest_rate = isset($br_interest_rate) ? (float)$br_interest_rate : 0;
+            $cancelledPrincipal = 0;
+            $predecessorBr      = isset($row['br_reset_br_id']) ? (int)$row['br_reset_br_id'] : 0;
+            $hasResetCols       = bms_column_exists($condb, 'borrow_request', 'br_is_reset') && bms_column_exists($condb, 'borrow_request', 'br_reset_br_id');
 
-		// ดึงข้อมูลปัจจุบันจาก borrow_request ก่อน (ยังไม่อัปเดต) เพื่อตรวจสอบเงื่อนไข
-		$sql1 = "SELECT * FROM borrow_request
-		INNER JOIN member ON borrow_request.mem_id=member.mem_id
-		WHERE borrow_request.br_id = $br_id";
-		$result1 = mysqli_query($condb, $sql1);
-		$row = mysqli_fetch_array($result1, MYSQLI_ASSOC);
-		if (!$row) {
-			mysqli_close($condb);
-			ob_end_clean();
-			echo "<script type='text/javascript'>alert('ไม่พบข้อมูลคำขอ'); window.location='borrow_request.php';</script>";
-			exit;
-		}
+            if ($predecessorBr > 0) {
+                $predRow = bms_fetch_one(
+                    $condb,
+                    'SELECT br_id, br_amount, br_months_pay FROM borrow_request WHERE br_id = ? AND mem_id = ? AND br_status = 1 LIMIT 1 FOR UPDATE',
+                    'is',
+                    [$predecessorBr, $borrowerId]
+                );
+                $unpaidRows = bms_fetch_all(
+                    $condb,
+                    'SELECT bw_id FROM borrowing WHERE br_id = ? AND bw_status = 0 FOR UPDATE',
+                    'i',
+                    [$predecessorBr]
+                );
+                $unpaidCnt = count($unpaidRows);
+                if ($predRow !== null && $unpaidCnt > 0) {
+                    $mpa = max(1, (int)$predRow['br_months_pay']);
+                    $cancelledPrincipal = (int)round(((float)$predRow['br_amount'] / (float)$mpa) * (float)$unpaidCnt);
+                }
+                bms_execute($condb, 'UPDATE borrowing SET bw_status = 2 WHERE br_id = ? AND bw_status = 0', 'i', [$predecessorBr]);
+                if ($hasResetCols) {
+                    bms_execute(
+                        $condb,
+                        'UPDATE borrow_request SET br_is_reset = 1, br_reset_br_id = ? WHERE br_id = ? AND mem_id = ? LIMIT 1',
+                        'iis',
+                        [$br_id, $predecessorBr, $borrowerId]
+                    );
+                }
+            }
 
-		$has_reset_col_apr = false;
-		$cr_rapr = @mysqli_query($condb, "SHOW COLUMNS FROM borrow_request LIKE 'br_is_reset'");
-		if ($cr_rapr && mysqli_fetch_assoc($cr_rapr)) {
-			$has_reset_col_apr = true;
-		}
+            if ($memStatus === 2 || $memStatus === 3) {
+                $creditCol     = ($brType === 1) ? 'mem_common_credit' : 'mem_emergency_credit';
+                $currentCredit = (int)$row[$creditCol];
+                $newCredit     = min($maxCredit, max(0, $currentCredit + $cancelledPrincipal - (int)round($approvedAmount)));
+                bms_execute(
+                    $condb,
+                    "UPDATE member SET {$creditCol} = ? WHERE mem_id = ?",
+                    'is',
+                    [$newCredit, $borrowerId]
+                );
+            }
 
-		// ตรวจสอบเงื่อนไขก่อนอนุมัติ: ค้ำบุคคล = ต้อง guarantor_1_approve=1 และ guarantor_2_approve=1
-		$br_type = (int)$row['br_type'];
-		$guarantee_type_row = (int)$row['guarantee_type'];
-		$g1_approve = isset($row['guarantor_1_approve']) ? (int)$row['guarantor_1_approve'] : 0;
-		$g2_approve = isset($row['guarantor_2_approve']) ? (int)$row['guarantor_2_approve'] : 0;
-		$mem_amount_stock = isset($row['mem_amount_stock']) ? (int)$row['mem_amount_stock'] : 0;
-		$original_br_amount = (float)$row['br_amount'];
+            $alertMsg = "คำขอกู้เลขที่ #{$br_id} จำนวน " . number_format($approvedAmount) . " บาท ได้รับการอนุมัติแล้ว";
+            bms_execute($condb, 'INSERT INTO borrow_alert (mem_id, ba_message, ba_date, ba_read_status) VALUES (?, ?, ?, 0)', 'sss', [$borrowerId, $alertMsg, $dateNow]);
+            bms_log($condb, $actor, "อนุมัติคำขอกู้ #{$br_id} สมาชิก {$borrowerId} วงเงิน " . number_format($approvedAmount) . " บาท ({$approvedMonths} งวด)");
 
-		// ดึงข้อมูลการตั้งค่าระบบปัจจุบัน
-		$sql_sys = "SELECT * FROM system WHERE st_id = 1";
-		$res_sys = mysqli_query($condb, $sql_sys);
-		$sys_row = mysqli_fetch_array($res_sys, MYSQLI_ASSOC);
-		$guarantor_active = isset($sys_row['st_guarantor_active']) ? (int)$sys_row['st_guarantor_active'] : 1;
+            mysqli_commit($condb);
+            bms_redirect('borrow_request.php?approved=1');
+        }
 
-		$canApprove = false;
-		if ($guarantee_type_row === 1) {
-			// ค้ำประกันด้วยบุคคล: อนุมัติได้เฉพาะเมื่อผู้ค้ำทั้ง 2 คนอนุมัติแล้ว หรือปิดระบบรับรองไว้
-			if ($guarantor_active === 0) {
-				$canApprove = true;
-			} else {
-				$canApprove = ($g1_approve === 1 && $g2_approve === 1);
-			}
-		} elseif ($guarantee_type_row === 2) {
-			$canApprove = ($mem_amount_stock > $original_br_amount);
-		}
+        // Reject (br_status === 2)
+        $br_respond = trim((string)($_POST['br_respond'] ?? ''));
+        if ($br_respond === '') {
+            mysqli_rollback($condb);
+            bms_redirect('approve.php?br_id=' . $br_id . '&error=invalid');
+        }
 
-		if (!$canApprove) {
-			mysqli_close($condb);
-			ob_end_clean();
-			echo "<script type='text/javascript'>";
-			echo "alert('ไม่สามารถอนุมัติได้: กรณีค้ำบุคคลต้องมีผู้ค้ำทั้ง 2 คนอนุมัติแล้ว (ผู้ค้ำ 1 และผู้ค้ำ 2) หรือกรณีค้ำด้วยหุ้นต้องมีจำนวนหุ้นมากกว่าวงเงินกู้');";
-			echo "window.location = 'approve.php?br_id=" . (int)$br_id . "';";
-			echo "</script>";
-			exit;
-		}
+        $updated = bms_execute(
+            $condb,
+            'UPDATE borrow_request
+             SET br_status = 2, br_approve_by = ?, br_respond = ?, br_date_approve = ?
+             WHERE br_id = ? AND br_status = 0',
+            'sssi',
+            [$actor, $br_respond, $dateNow, $br_id]
+        );
+        if ($updated !== 1) {
+            throw new RuntimeException('Failed to reject borrow_request.');
+        }
 
-		// ผ่านเงื่อนไขแล้ว ค่อยอัปเดต br_status = 1
-		$sql = "UPDATE borrow_request SET 
-		br_amount = $br_amount,
-		br_months_pay = $br_months_pay,
-		br_status = $br_status,
-		br_approve_by = '$br_approve_by',
-		br_interest_rate = $br_interest_rate,
-		br_date_approve = '$date'
-		WHERE borrow_request.br_id = $br_id";
-		$result = mysqli_query($condb, $sql) or die ("Error in query: $sql " . mysqli_error($condb). "<br>$sql");
+        if (bms_column_exists($condb, 'borrow_request', 'br_is_reset') && bms_column_exists($condb, 'borrow_request', 'br_reset_br_id')) {
+            bms_execute($condb, 'UPDATE borrow_request SET br_is_reset = 0, br_reset_br_id = NULL WHERE br_reset_br_id = ?', 'i', [$br_id]);
+        }
 
-		// ดึงข้อมูลล่าสุดหลังอัปเดต (สำหรับคำนวณงวดและอัปเดตวงเงิน)
-		$result1 = mysqli_query($condb, $sql1);
-		$row = mysqli_fetch_array($result1, MYSQLI_ASSOC);
+        $alertMsg = "คำขอกู้เลขที่ #{$br_id} ไม่ได้รับการอนุมัติ เหตุผล: {$br_respond}";
+        bms_execute($condb, 'INSERT INTO borrow_alert (mem_id, ba_message, ba_date, ba_read_status) VALUES (?, ?, ?, 0)', 'sss', [$borrowerId, $alertMsg, $dateNow]);
+        bms_log($condb, $actor, "ไม่อนุมัติคำขอกู้ #{$br_id} สมาชิก {$borrowerId} เหตุผล: {$br_respond}");
 
-		$sql2 = "SELECT * FROM system";
-		$result2 = mysqli_query($condb, $sql2);
-		$row_system = mysqli_fetch_array($result2, MYSQLI_ASSOC);
-		
-		// คำนวณเงินที่ต้องจ่ายแต่ละเดือน (รายจ่ายแต่ละงวด) แล้วบันทึกลง borrowing
-		// สูตร: ดอกเบี้ยต่องวด = ปัดขึ้น(ยอดคงค้าง × อัตราดอกเบี้ยต่อปี/12 / 100), ยอดชำระต่องวด = เงินต้นต่องวด + ดอกเบี้ย
-		// เงินกู้สามัญ (br_type=1): เงินต้นต่องวดคงที่จากระบบ (ครู/เจ้าหน้าที่). เงินกู้ฉุกเฉิน (br_type=2): เงินต้นต่องวด = ยอดกู้/จำนวนงวด
-		$br_amount = $original_br_amount;
-		$br_months_pay = (int)$row['br_months_pay'];
-		$br_interest_rate = (float)$row['br_interest_rate'];
-		$mem_status = (int)$row['mem_status'];
-		$st_amount_cost_teacher = (float)$row_system['st_amount_cost_teacher'];
-		$st_amount_cost_officer = (float)$row_system['st_amount_cost_officer'];
-		$interest_rate_monthly = $br_interest_rate / 12;
-
-		$st_dateline_int = (int) $st_dateline;
-		if ($st_dateline_int < 1) {
-			$st_dateline_int = 1;
-		} elseif ($st_dateline_int > 31) {
-			$st_dateline_int = 31;
-		}
-		// งวดแรก = วันตัดรอบ (st_dateline) ของเดือนถัดไปหลังวันที่อนุมัติ; งวดถัดไปบวกทีละ 1 เดือนตามปฏิทิน
-		$approveDateObj = new DateTime(substr($date, 0, 10));
-		$firstDueDate = clone $approveDateObj;
-		$firstDueDate->modify('first day of next month');
-		$maxDaysFirst = (int) $firstDueDate->format('t');
-		$dueDay = min($st_dateline_int, $maxDaysFirst);
-		$firstDueDate->setDate(
-			(int) $firstDueDate->format('Y'),
-			(int) $firstDueDate->format('m'),
-			$dueDay
-		);
-
-		if ($mem_status != 2 && $mem_status != 3) {
-			$result1 = true; // ไม่สร้างงวดสำหรับสถานะอื่น
-		} else for($i = 1; $i <= $br_months_pay; $i++) {
-			$bw_interest = (int)ceil(($br_amount * $interest_rate_monthly) / 100);
-			if ($br_type == 2) {
-				// เงินกู้ฉุกเฉิน: เงินต้นต่องวด = ยอดกู้ / จำนวนงวด (งวดสุดท้ายจ่ายยอดคงเหลือ)
-				$principal_this = ($i < $br_months_pay) ? ($original_br_amount / $br_months_pay) : $br_amount;
-				$br_per_months = $principal_this + $bw_interest;
-				$br_amount -= $principal_this;
-			} else {
-				// เงินกู้สามัญ: เงินต้นต่องวดคงที่จากระบบ
-				$principal_this = ($mem_status == 2) ? $st_amount_cost_teacher : $st_amount_cost_officer;
-				$br_per_months = $principal_this + $bw_interest;
-				$br_amount -= $principal_this;
-			}
-			$round_pay = $i . '/' . $br_months_pay;
-			$payDate = clone $firstDueDate;
-			if ($i > 1) {
-				$payDate->modify('+' . ($i - 1) . ' months');
-			}
-			$maxDaysM = (int) $payDate->format('t');
-			$dayUse = min($st_dateline_int, $maxDaysM);
-			$payDate->setDate(
-				(int) $payDate->format('Y'),
-				(int) $payDate->format('m'),
-				$dayUse
-			);
-			$dateline = $payDate->format('Y-m-d');
-
-			$br_id_safe = (int)$br_id;
-			$mem_id_safe = mysqli_real_escape_string($condb, $mem_id);
-			$br_per_months_safe = (float)$br_per_months;
-			$round_pay_safe = mysqli_real_escape_string($condb, $round_pay);
-			$dateline_safe = mysqli_real_escape_string($condb, $dateline);
-
-			$sql2 = "INSERT INTO borrowing (bw_id, br_id, mem_id, bw_amount, bw_round, bw_date_pay, bw_status) 
-			VALUES (NULL, $br_id_safe, '$mem_id_safe', $br_per_months_safe, '$round_pay_safe', '$dateline_safe', 0)";
-			$result1 = mysqli_query($condb, $sql2);
-		}
-
-		// หลังอนุมัติ: หักวงเงินกู้จากเครดิตคงเหลือของสมาชิกตามประเภทที่กู้
-		$update_credit_ok = true;
-		if ($mem_status == 2 || $mem_status == 3) { // ครู / เจ้าหน้าที่ เท่านั้นที่มีวงเงิน
-			$mem_id_credit = mysqli_real_escape_string($condb, $row['mem_id']);
-			if ($br_type === 1) { // เงินกู้สามัญ
-				$current_common = isset($row['mem_common_credit']) ? (int)$row['mem_common_credit'] : 0;
-				$new_common = $current_common - (int)$original_br_amount;
-				if ($new_common < 0) $new_common = 0;
-				$sql_credit = "UPDATE member SET mem_common_credit = $new_common WHERE mem_id = '$mem_id_credit'";
-			} elseif ($br_type === 2) { // เงินกู้ฉุกเฉิน
-				$current_emergency = isset($row['mem_emergency_credit']) ? (int)$row['mem_emergency_credit'] : 0;
-				$new_emergency = $current_emergency - (int)$original_br_amount;
-				if ($new_emergency < 0) $new_emergency = 0;
-				$sql_credit = "UPDATE member SET mem_emergency_credit = $new_emergency WHERE mem_id = '$mem_id_credit'";
-			} else {
-				$sql_credit = '';
-			}
-
-			if (!empty($sql_credit)) {
-				$update_credit_ok = mysqli_query($condb, $sql_credit);
-			}
-		}
-
-		// คำขอใหม่ที่แทน/รีเนรจี: br_reset_br_id = เลขสัญญาเดิม — ยกเลิกงวดค้าง + ตั้งสัญญาเดิมเป็น รีเซ็ต หลังอนุมัติสำเร็จ
-		$predecessor_br = isset($row['br_reset_br_id']) ? (int) $row['br_reset_br_id'] : 0;
-		if ($predecessor_br > 0) {
-			mysqli_query($condb, "UPDATE borrowing SET bw_status = 2 WHERE br_id = $predecessor_br AND bw_status = 0");
-			if ($has_reset_col_apr) {
-				$mem_ow = mysqli_real_escape_string($condb, $row['mem_id']);
-				mysqli_query($condb, "UPDATE borrow_request SET br_is_reset=1, br_reset_br_id=" . (int) $br_id . " WHERE br_id=" . $predecessor_br . " AND mem_id='" . $mem_ow . "' LIMIT 1");
-			}
-		}
-
-		if($result and $result1 and $update_credit_ok){
-			mysqli_close($condb);
-			ob_end_clean();
-			echo "<script type='text/javascript'>";
-			echo "window.location = 'borrow_request.php'; ";
-			echo "</script>";
-			exit;
-		}
-		else{
-			mysqli_close($condb);
-			ob_end_clean();
-			echo "<script type='text/javascript'>";
-			echo "window.location = 'borrow_db.php'; ";
-			echo "</script>";
-			exit;
-		}
-	}
-	elseif($br_status == 2) {
-		// Type casting เพื่อป้องกัน SQL Injection
-		$br_id = (int)$br_id;
-		$br_status = (int)$br_status;
-
-		$has_reset_rej = false;
-		$cr_rej = @mysqli_query($condb, "SHOW COLUMNS FROM borrow_request LIKE 'br_is_reset'");
-		if ($cr_rej && mysqli_fetch_assoc($cr_rej)) {
-			$has_reset_rej = true;
-		}
-		
-		$sql = "UPDATE borrow_request SET
-		br_status = $br_status,
-		br_approve_by = '$br_approve_by',
-		br_respond = '$br_respond',
-		br_date_approve = '$date'
-		WHERE borrow_request.br_id = $br_id";
-
-		$result = mysqli_query($condb, $sql) or die ("Error in query: $sql " . mysqli_error($condb). "<br>$sql");
-
-		// ไม่อนุมัติ: ย้อนสัญญาเดิมที่ (ระบบเดิม) ถูกตั้ง รีเซ็ต/ชี้มาคำขอนี้ — คืนสถานะก่อนมีคำขอแทน
-		if ($result && $has_reset_rej) {
-			mysqli_query($condb, "UPDATE borrow_request SET br_is_reset=0, br_reset_br_id=NULL WHERE br_reset_br_id = " . (int) $br_id);
-		}
-
-		if($result){
-			mysqli_close($condb);
-			ob_end_clean();
-			echo "<script type='text/javascript'>";
-			echo "window.location = 'borrow_request.php'; ";
-			echo "</script>";
-			exit;
-		}
-		else{
-			mysqli_close($condb);
-			ob_end_clean();
-			echo "<script type='text/javascript'>";
-			echo "window.location = 'borrow_db.php'; ";
-			echo "</script>";
-			exit;
-		}
-	}
-	else {
-		mysqli_close($condb);
-		ob_end_clean();
-		echo "<script type='text/javascript'>";
-		echo "alert('กรุณาเลือก สถานะคำขอ'); ";
-		echo "window.location = 'borrow_request.php'; ";
-		echo "</script>";
-		exit;
-	}
+        mysqli_commit($condb);
+        bms_redirect('borrow_request.php?rejected=1');
+    } catch (Throwable $e) {
+        mysqli_rollback($condb);
+        error_log('Approve/Reject borrow error: ' . $e->getMessage());
+        bms_redirect('approve.php?br_id=' . $br_id . '&error=1');
+    }
 }
 
-?>
+bms_redirect('borrow_request.php');

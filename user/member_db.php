@@ -1,73 +1,83 @@
 <?php
-session_start();
-if (!isset($_SESSION['mem_id']) || $_SESSION['mem_status'] == '1') {
-    header('Location: ../login.php');
-    exit;
-}
-include('../config/condb.php');
+require_once __DIR__ . '/../includes/bootstrap.php';
+require_once __DIR__ . '/../config/condb.php';
 
-$member = isset($_POST['member']) ? $_POST['member'] : '';
+bms_require_role(['2', '3']);
+bms_require_csrf('index.php');
 
-if ($member != 'edit_profile') {
-    header('Location: index.php');
-    exit;
-}
+$mem_id = (string)$_SESSION['mem_id'];
+$action = (string)($_POST['member'] ?? '');
 
-// แก้ไขโปรไฟล์ตัวเอง (เฉพาะสมาชิกที่ล็อกอิน)
-$mem_id       = mysqli_real_escape_string($condb, $_POST["mem_id"]);
-if ($mem_id !== $_SESSION['mem_id']) {
-    header('Location: index.php?error=1');
-    exit;
+if ($action === 'read_alerts') {
+    bms_execute(
+        $condb,
+        'UPDATE borrow_alert SET ba_read_status = 1 WHERE mem_id = ? AND ba_read_status = 0',
+        's',
+        [$mem_id]
+    );
+    bms_redirect('index.php?done=1');
 }
 
-$mem_username = mysqli_real_escape_string($condb, $_POST["mem_username"]);
-$mem_name     = mysqli_real_escape_string($condb, $_POST["mem_name"]);
-$mem_phone    = mysqli_real_escape_string($condb, $_POST["mem_phone"]);
-$mem_address  = mysqli_real_escape_string($condb, $_POST["mem_address"]);
-
-$sql_old = "SELECT mem_username FROM member WHERE mem_id = '$mem_id'";
-$rs_old = mysqli_query($condb, $sql_old);
-$row_old = mysqli_fetch_assoc($rs_old);
-
-$is_password_changed = !empty($_POST["mem_password_new"]);
-$is_username_changed = ($mem_username != $row_old['mem_username']);
-
-$check_user = "SELECT mem_id FROM member WHERE mem_username = '$mem_username' AND mem_id != '$mem_id'";
-$result_user = mysqli_query($condb, $check_user);
-if (mysqli_num_rows($result_user) > 0) {
-    echo "<script>alert('Username นี้มีผู้อื่นใช้แล้ว'); window.history.back();</script>";
-    exit;
+if ($action !== 'edit_profile') {
+    bms_redirect('index.php');
 }
 
-$password_update = "";
+$mem_username = trim((string)($_POST['mem_username'] ?? ''));
+$mem_name     = trim((string)($_POST['mem_name'] ?? ''));
+$mem_phone    = trim((string)($_POST['mem_phone'] ?? ''));
+$mem_address  = trim((string)($_POST['mem_address'] ?? ''));
+$new_pass     = (string)($_POST['mem_password_new'] ?? '');
+
+if (
+    !preg_match('/^\d{10}$/', $mem_phone)
+    || $mem_username === '' || mb_strlen($mem_username) > 20
+    || $mem_name === '' || mb_strlen($mem_name) > 80
+) {
+    bms_redirect('index.php?error=invalid');
+}
+
+$row_old = bms_fetch_one($condb, 'SELECT mem_username FROM member WHERE mem_id = ? LIMIT 1', 's', [$mem_id]);
+if ($row_old === null) {
+    bms_destroy_session();
+    bms_redirect('../login.php');
+}
+
+$dup = bms_fetch_one(
+    $condb,
+    'SELECT mem_id FROM member WHERE mem_username = ? AND mem_id != ? LIMIT 1',
+    'ss',
+    [$mem_username, $mem_id]
+);
+if ($dup !== null) {
+    bms_redirect('index.php?error=duplicate');
+}
+
+$is_password_changed = ($new_pass !== '');
+$is_username_changed = ($mem_username !== (string)$row_old['mem_username']);
+
 if ($is_password_changed) {
-    $mem_password_new = password_hash($_POST["mem_password_new"], PASSWORD_DEFAULT);
-    $password_update = ", mem_password='$mem_password_new'";
+    $mem_password_new = password_hash($new_pass, PASSWORD_DEFAULT);
+    bms_execute(
+        $condb,
+        'UPDATE member SET mem_username = ?, mem_name = ?, mem_phone = ?, mem_address = ?, mem_password = ? WHERE mem_id = ?',
+        'ssssss',
+        [$mem_username, $mem_name, $mem_phone, $mem_address, $mem_password_new, $mem_id]
+    );
+} else {
+    bms_execute(
+        $condb,
+        'UPDATE member SET mem_username = ?, mem_name = ?, mem_phone = ?, mem_address = ? WHERE mem_id = ?',
+        'sssss',
+        [$mem_username, $mem_name, $mem_phone, $mem_address, $mem_id]
+    );
 }
 
-$sql = "UPDATE member SET 
-        mem_username='$mem_username',
-        mem_name='$mem_name',   
-        mem_phone='$mem_phone',
-        mem_address='$mem_address'
-        $password_update
-        WHERE mem_id='$mem_id'";
+bms_log($condb, $mem_id, 'แก้ไขข้อมูลส่วนตัว');
 
-$result = mysqli_query($condb, $sql);
-
-if ($result) {
-    if ($is_password_changed || $is_username_changed) {
-        session_destroy();
-        echo "<script>";
-        echo "alert('ข้อมูลสำคัญมีการเปลี่ยนแปลง กรุณาเข้าสู่ระบบใหม่อีกครั้ง');";
-        echo "window.location = '../login.php';";
-        echo "</script>";
-        exit;
-    }
-    $_SESSION['mem_name'] = $mem_name;
-    header("Location: index.php?mem_editp=1");
-    exit;
+if ($is_password_changed || $is_username_changed) {
+    bms_destroy_session();
+    bms_redirect('../login.php?relogin=1');
 }
 
-header("Location: index.php?error=1");
-mysqli_close($condb);
+$_SESSION['mem_name'] = $mem_name;
+bms_redirect('index.php?mem_editp=1');

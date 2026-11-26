@@ -1,72 +1,85 @@
 <?php
-session_start();
-if (!isset($_SESSION['mem_id']) || ($_SESSION['mem_status'] != '2' && $_SESSION['mem_status'] != '3')) {
-    header("Location: ../login.php");
-    exit();
+require_once __DIR__ . '/../includes/bootstrap.php';
+bms_require_role(['2', '3']);
+
+$menu = 'borrow';
+include(__DIR__ . '/../includes/header.php');
+
+$mem_id = (string)$_SESSION['mem_id'];
+$member = bms_fetch_one(
+    $condb,
+    'SELECT mem_name, mem_common_credit, mem_emergency_credit, mem_amount_stock, mem_status FROM member WHERE mem_id = ? LIMIT 1',
+    's',
+    [$mem_id]
+);
+if ($member === null) {
+    bms_destroy_session();
+    bms_redirect('../login.php');
 }
 
-$menu = "borrow";
-include('../config/condb.php');
-include('../includes/header.php');
+$sys            = bms_get_system_config($condb);
+$guarantor_list = bms_fetch_all(
+    $condb,
+    'SELECT mem_id, mem_name, mem_status FROM member WHERE mem_status IN (2, 3) AND mem_id != ? ORDER BY mem_name ASC',
+    's',
+    [$mem_id]
+);
 
-$mem_id = mysqli_real_escape_string($condb, $_SESSION['mem_id']);
-$sql_mem = "SELECT mem_name, mem_common_credit, mem_emergency_credit, mem_amount_stock, mem_status FROM member WHERE mem_id = '$mem_id'";
-$rs_mem = mysqli_query($condb, $sql_mem);
-$member = mysqli_fetch_assoc($rs_mem);
-if (!$member) {
-    header("Location: ../login.php");
-    exit();
-}
-
-$sql_system = "SELECT * FROM system WHERE st_id = 1";
-$rs_sys = mysqli_query($condb, $sql_system);
-$sys = mysqli_fetch_assoc($rs_sys);
-
-$query_mem = "SELECT mem_id, mem_name, mem_status FROM member WHERE mem_status IN (2, 3) AND mem_id != '$mem_id' ORDER BY mem_name ASC";
-$rs_guar = mysqli_query($condb, $query_mem);
-$guarantor_list = [];
-while ($m = mysqli_fetch_assoc($rs_guar)) {
-    $guarantor_list[] = $m;
-}
-
-// ตรวจสอบสัญญากู้ที่ยังค้างชำระอยู่ (br_status=1 และมีงวดที่ยังไม่จ่าย bw_status=0)
 $active_loans = [];
 foreach ([1, 2] as $loan_type) {
-    $sql_active = "SELECT r.br_id, r.br_amount, r.br_months_pay,
-                         COUNT(CASE WHEN b.bw_status = 0 THEN 1 END) AS unpaid_count,
-                         COUNT(CASE WHEN b.bw_status = 1 THEN 1 END) AS paid_count
-                  FROM borrow_request r
-                  INNER JOIN borrowing b ON r.br_id = b.br_id
-                  WHERE r.mem_id = '$mem_id' AND r.br_type = $loan_type AND r.br_status = 1
-                  GROUP BY r.br_id
-                  HAVING unpaid_count > 0
-                  ORDER BY r.br_id DESC
-                  LIMIT 1";
-    $rs_active = mysqli_query($condb, $sql_active);
-    $row_active = $rs_active ? mysqli_fetch_assoc($rs_active) : null;
-    if ($row_active) {
-        // ประเมินยอดหนี้คงเหลือ (เงินต้น) = (วงเงินกู้ / จำนวนงวดทั้งหมด) * จำนวนงวดที่เหลือ
-        $remaining_principal = round(($row_active['br_amount'] / $row_active['br_months_pay']) * $row_active['unpaid_count']);
-        $row_active['remaining_principal'] = $remaining_principal;
+    $row_active = bms_fetch_one(
+        $condb,
+        'SELECT r.br_id, r.br_amount, r.br_months_pay,
+                COUNT(CASE WHEN b.bw_status = 0 THEN 1 END) AS unpaid_count,
+                COUNT(CASE WHEN b.bw_status = 1 THEN 1 END) AS paid_count
+         FROM borrow_request r
+         INNER JOIN borrowing b ON r.br_id = b.br_id
+         WHERE r.mem_id = ? AND r.br_type = ? AND r.br_status = 1
+         GROUP BY r.br_id, r.br_amount, r.br_months_pay
+         HAVING unpaid_count > 0
+         ORDER BY r.br_id DESC
+         LIMIT 1',
+        'si',
+        [$mem_id, $loan_type]
+    );
+    if ($row_active !== null) {
+        $mpa = max(1, (int)$row_active['br_months_pay']);
+        $row_active['remaining_principal'] = (int)round(((float)$row_active['br_amount'] / (float)$mpa) * (float)$row_active['unpaid_count']);
         $active_loans[$loan_type] = $row_active;
     }
 }
+
+$errMessages = [
+    'active_loan'      => 'ไม่สามารถยื่นคำขอกู้ประเภทนี้ได้ เนื่องจากยังมีสัญญาที่ค้างชำระอยู่ กรุณาเลือก <strong>กู้เพิ่ม</strong> หากต้องการเริ่มสัญญาใหม่และรวมยอด',
+    'invalid_reset'    => 'ข้อมูลสัญญาเดิมสำหรับการกู้เพิ่มไม่ถูกต้อง หรือไม่มีงวดค้างชำระ',
+    'over_limit'       => 'จำนวนเงินกู้เกินวงเงินสูงสุดที่ระบบกำหนด',
+    'over_months'      => 'จำนวนงวดผ่อนชำระเกินระยะเวลาสูงสุดที่ระบบกำหนด',
+    'bad_guarantor'    => 'ข้อมูลผู้ค้ำประกันไม่ถูกต้อง กรุณาเลือกผู้ค้ำประกัน 2 ท่านที่แตกต่างกัน',
+    'low_stock'        => 'จำนวนเงินหุ้นสะสมไม่เพียงพอต่อวงเงินกู้ที่ร้องขอ',
+    'low_reset_amount' => 'วงเงินที่กู้ใหม่ต้องมากกว่ายอดหนี้คงเหลือเดิม',
+    'pending_exists'   => 'คุณมีคำขอกู้ประเภทนี้ที่กำลังรอพิจารณาอยู่แล้ว กรุณารอผลการพิจารณาก่อนยื่นใหม่',
+    'csrf'             => 'เซสชันหมดอายุหรือไม่ถูกต้อง กรุณายื่นคำขอใหม่อีกครั้ง',
+    '1'                => 'ไม่สามารถบันทึกคำขอกู้ได้ กรุณาตรวจสอบข้อมูลแล้วลองใหม่อีกครั้ง',
+];
+$errCode = (string)($_GET['err'] ?? ($_GET['error'] ?? ''));
+$errHtml = $errMessages[$errCode] ?? '';
+$maxCommonUser = bms_get_max_credit($sys, $member['mem_status'], 1);
 ?>
 
 <section class="content">
-  <div class="container-fluid py-4">
+  <div class="container-fluid py-2">
     <div class="row justify-content-center">
-      <div class="col-lg-8">
+      <div class="col-12 col-lg-9 col-xl-8">
         <div class="card border-0 shadow-sm">
           <div class="card-header bg-primary text-white py-3">
             <h5 class="mb-0"><i class="fas fa-hand-holding-usd me-2"></i> ยื่นคำขอกู้เงิน</h5>
           </div>
-            <div class="card-body p-4">
+            <div class="card-body p-3 p-md-4">
             <div class="alert alert-light border mb-3">
-              <strong>ผู้ขอกู้:</strong> <?php echo htmlspecialchars($member['mem_name']); ?>
-              &nbsp;|&nbsp; วงเงินสามัญ: <?php echo number_format($member['mem_common_credit']); ?> บาท
-              &nbsp;|&nbsp; วงเงินฉุกเฉิน: <?php echo number_format($member['mem_emergency_credit']); ?> บาท
-              &nbsp;|&nbsp; จำนวนเงินหุ้น: <?php echo number_format(isset($member['mem_amount_stock']) ? (int)$member['mem_amount_stock'] : 0); ?> บาท
+              <strong>ผู้ขอกู้:</strong> <?php echo e($member['mem_name']); ?>
+              &nbsp;|&nbsp; วงเงินสามัญ: <?php echo number_format((int)$member['mem_common_credit']); ?> บาท
+              &nbsp;|&nbsp; วงเงินฉุกเฉิน: <?php echo number_format((int)$member['mem_emergency_credit']); ?> บาท
+              &nbsp;|&nbsp; จำนวนเงินหุ้น: <?php echo number_format((int)$member['mem_amount_stock']); ?> บาท
             </div>
 
             <?php if (!empty($active_loans)): ?>
@@ -77,8 +90,8 @@ foreach ([1, 2] as $loan_type) {
                   <strong>สัญญาเงินกู้ที่ยังค้างชำระ:</strong>
                   <?php foreach ($active_loans as $type => $loan): ?>
                   <div class="mt-1">
-                    <span class="badge <?php echo $type == 1 ? 'bg-primary' : 'bg-warning text-dark'; ?>">
-                      <?php echo $type == 1 ? 'สามัญ' : 'ฉุกเฉิน'; ?>
+                    <span class="badge <?php echo ((int)$type === 1) ? 'bg-primary' : 'bg-warning text-dark'; ?>">
+                      <?php echo ((int)$type === 1) ? 'สามัญ' : 'ฉุกเฉิน'; ?>
                     </span>
                     สัญญาเลขที่ <strong>#<?php echo (int)$loan['br_id']; ?></strong>
                     &nbsp;|&nbsp; วงเงิน <?php echo number_format((float)$loan['br_amount']); ?> บาท
@@ -95,15 +108,14 @@ foreach ([1, 2] as $loan_type) {
             </div>
             <?php endif; ?>
 
-            <?php if (isset($_GET['err']) && $_GET['err'] === 'active_loan'): ?>
+            <?php if ($errHtml !== ''): ?>
             <div class="alert alert-danger mb-3">
-              <i class="fas fa-ban me-1"></i>
-              ไม่สามารถยื่นคำขอกู้ประเภทนี้ได้ เนื่องจากยังมีสัญญาที่ค้างชำระอยู่ กรุณาเลือก <strong>กู้เพิ่ม</strong> หากต้องการเริ่มสัญญาใหม่และรวมยอด
+              <i class="fas fa-ban me-1"></i> <?php echo $errHtml; ?>
             </div>
             <?php endif; ?>
 
             <form action="request_save.php" method="POST" id="formBorrow">
-              <input type="hidden" name="mem_id" value="<?php echo htmlspecialchars($mem_id); ?>">
+              <?php echo bms_csrf_field(); ?>
               <input type="hidden" name="br_is_reset" id="br_is_reset" value="0">
               <input type="hidden" name="br_reset_br_id" id="br_reset_br_id" value="">
 
@@ -121,14 +133,14 @@ foreach ([1, 2] as $loan_type) {
               <div id="loan_details" style="display:none;">
                 <div class="row mb-3">
                   <label class="col-sm-3 col-form-label">วงเงินกู้ (บาท)</label>
-                  <div class="col-sm-6">
-                    <input type="number" class="form-control" id="amt_common" name="br_amount_common" min="1" style="display:none;" placeholder="สูงสุด <?php echo number_format($member['mem_status']=='2' ? $sys['st_max_amount_common_teacher'] : $sys['st_max_amount_common_officer']); ?> บาท">
-                    <input type="number" class="form-control" id="amt_emergency" name="br_amount_emergency" min="1" max="<?php echo (int)$sys['st_max_amount_emergency']; ?>" style="display:none;" placeholder="สูงสุด <?php echo number_format($sys['st_max_amount_emergency']); ?>">
+                  <div class="col-sm-9 col-md-6">
+                    <input type="number" class="form-control" id="amt_common" name="br_amount_common" min="1" max="<?php echo $maxCommonUser; ?>" style="display:none;" placeholder="สูงสุด <?php echo number_format($maxCommonUser); ?> บาท">
+                    <input type="number" class="form-control" id="amt_emergency" name="br_amount_emergency" min="1" max="<?php echo (int)$sys['st_max_amount_emergency']; ?>" style="display:none;" placeholder="สูงสุด <?php echo number_format((int)$sys['st_max_amount_emergency']); ?>">
                   </div>
                 </div>
                 <div class="row mb-3">
                   <label class="col-sm-3 col-form-label">งวดผ่อนชำระ (เดือน)</label>
-                  <div class="col-sm-6">
+                  <div class="col-sm-9 col-md-6">
                     <input
                       type="number"
                       class="form-control"
@@ -155,12 +167,12 @@ foreach ([1, 2] as $loan_type) {
 
               <div id="reset_section" style="display:none;" class="mb-3">
                 <div class="alert alert-danger border-danger py-3">
-                  <div class="d-flex gap-2">
+                  <div class="d-flex flex-wrap gap-2">
                     <i class="fas fa-sync-alt text-danger mt-1 fs-5"></i>
                     <div class="w-100">
                       <strong class="text-danger">คำเตือน: มีสัญญาเงินกู้ประเภทนี้ที่ยังค้างชำระ</strong>
                       <p class="mb-2 mt-1 small" id="reset_info_text"></p>
-                      
+
                       <div id="reset_calc_section" class="p-2 mb-2 bg-white rounded border border-danger small" style="display:none;">
                         <div class="d-flex justify-content-between mb-1">
                           <span>วงเงินกู้ใหม่:</span>
@@ -193,8 +205,8 @@ foreach ([1, 2] as $loan_type) {
 
               <div class="row mb-3">
                 <label class="col-sm-3 col-form-label">อัตราดอกเบี้ย (% ต่อปี)</label>
-                <div class="col-sm-4">
-                  <input type="number" class="form-control" name="br_interest_rate" value="<?php echo htmlspecialchars(@$sys['st_interest'] ?: '0'); ?>" step="0.01" min="0" readonly>
+                <div class="col-sm-6 col-md-4">
+                  <input type="number" class="form-control" value="<?php echo e($sys['st_interest']); ?>" step="0.01" min="0" readonly>
                   <small class="text-muted">(ตามระบบ)</small>
                 </div>
               </div>
@@ -215,7 +227,6 @@ foreach ([1, 2] as $loan_type) {
                   <label class="col-sm-3 col-form-label">ผู้ค้ำคนที่ 1</label>
                   <div class="col-sm-9 position-relative">
                     <input type="text" class="form-control" id="guarantor_1_search" placeholder="พิมพ์ชื่อเพื่อค้นหา..." autocomplete="off">
-                    <input type="hidden" name="guarantor_1" id="guarantor_1_name">
                     <input type="hidden" name="guarantor_1_id" id="guarantor_1_id">
                     <div id="guarantor1Dropdown" class="list-group position-absolute w-100 shadow" style="display:none; max-height:200px; overflow-y:auto; z-index:10;"></div>
                   </div>
@@ -224,7 +235,6 @@ foreach ([1, 2] as $loan_type) {
                   <label class="col-sm-3 col-form-label">ผู้ค้ำคนที่ 2</label>
                   <div class="col-sm-9 position-relative">
                     <input type="text" class="form-control" id="guarantor_2_search" placeholder="พิมพ์ชื่อเพื่อค้นหา..." autocomplete="off">
-                    <input type="hidden" name="guarantor_2" id="guarantor_2_name">
                     <input type="hidden" name="guarantor_2_id" id="guarantor_2_id">
                     <div id="guarantor2Dropdown" class="list-group position-absolute w-100 shadow" style="display:none; max-height:200px; overflow-y:auto; z-index:10;"></div>
                   </div>
@@ -239,7 +249,7 @@ foreach ([1, 2] as $loan_type) {
                 </div>
               </div>
 
-              <div class="d-flex gap-2">
+              <div class="d-flex flex-wrap gap-2">
                 <button type="submit" class="btn btn-primary"><i class="fas fa-paper-plane me-1"></i> ยื่นคำขอ</button>
                 <a href="index.php" class="btn btn-outline-secondary">ยกเลิก</a>
               </div>
@@ -253,23 +263,29 @@ foreach ([1, 2] as $loan_type) {
 
 <script>
 (function() {
-  var guarantorList = <?php echo json_encode($guarantor_list, JSON_UNESCAPED_UNICODE); ?> || [];
-  var myMemStatus = '<?php echo (int)$member["mem_status"]; ?>';
-  var memberStock = <?php echo isset($member['mem_amount_stock']) ? (int)$member['mem_amount_stock'] : 0; ?>;
-  var maxCommon = myMemStatus == 2 ? <?php echo (int)@$sys['st_max_amount_common_teacher']; ?> : <?php echo (int)@$sys['st_max_amount_common_officer']; ?>;
-  var activeLoansData = <?php echo json_encode($active_loans, JSON_UNESCAPED_UNICODE); ?>;
+  var guarantorList = <?php echo bms_json($guarantor_list); ?> || [];
+  var memberStock = <?php echo (int)$member['mem_amount_stock']; ?>;
+  var maxCommon = <?php echo $maxCommonUser; ?>;
+  var activeLoansData = <?php echo bms_json($active_loans); ?>;
 
-  function renderGuarantor(q, dropdown, nameEl, idEl, searchEl) {
+  function renderGuarantor(q, dropdown, idEl, searchEl, excludeId) {
     var list = guarantorList.filter(function(m) {
+      if (excludeId && m.mem_id === excludeId) return false;
       if (!q) return true;
       return (m.mem_name && m.mem_name.toLowerCase().indexOf(q.toLowerCase()) !== -1) || (m.mem_id && m.mem_id.indexOf(q) !== -1);
     });
     dropdown.innerHTML = '';
     list.forEach(function(m) {
       var a = document.createElement('a');
-      a.href = '#'; a.className = 'list-group-item list-group-item-action';
+      a.href = '#';
+      a.className = 'list-group-item list-group-item-action';
       a.textContent = m.mem_name;
-      a.onclick = function(e) { e.preventDefault(); nameEl.value = m.mem_name; idEl.value = m.mem_id; searchEl.value = m.mem_name; dropdown.style.display = 'none'; };
+      a.onclick = function(e) {
+        e.preventDefault();
+        idEl.value = m.mem_id;
+        searchEl.value = m.mem_name;
+        dropdown.style.display = 'none';
+      };
       dropdown.appendChild(a);
     });
     dropdown.style.display = list.length ? 'block' : 'none';
@@ -291,25 +307,23 @@ foreach ([1, 2] as $loan_type) {
       document.getElementById('pay_emergency').required = v == '2';
       if (v == '1') { document.getElementById('amt_common').max = maxCommon; }
 
-      // ตรวจสอบสัญญาที่ยังค้างชำระสำหรับประเภทที่เลือก
       var activeLoan = (activeLoansData && activeLoansData[v]) ? activeLoansData[v] : null;
       var resetSection = document.getElementById('reset_section');
       var brIsReset = document.getElementById('br_is_reset');
       var brResetBrId = document.getElementById('br_reset_br_id');
       var confirmReset = document.getElementById('confirm_reset');
       var resetCalcSection = document.getElementById('reset_calc_section');
+      var infoEl = document.getElementById('reset_info_text');
 
       if (activeLoan) {
         var typeName = v == '1' ? 'เงินกู้สามัญ' : 'เงินกู้ฉุกเฉิน';
-        document.getElementById('reset_info_text').innerHTML =
-          'สัญญา' + typeName + ' เลขที่ <strong>#' + activeLoan.br_id + '</strong>' +
-          ' ยังเหลืออีก <strong>' + activeLoan.unpaid_count + '/' + activeLoan.br_months_pay + ' งวด</strong> (ยอดหนี้คงเหลือ <strong>' + Number(activeLoan.remaining_principal).toLocaleString('th-TH') + '</strong> บาท)';
+        infoEl.textContent = 'สัญญา' + typeName + ' เลขที่ #' + activeLoan.br_id + ' ยังเหลืออีก ' + activeLoan.unpaid_count + '/' + activeLoan.br_months_pay + ' งวด (ยอดหนี้คงเหลือ ' + Number(activeLoan.remaining_principal).toLocaleString('th-TH') + ' บาท)';
         resetSection.style.display = 'block';
         if (resetCalcSection) resetCalcSection.style.display = 'block';
         brIsReset.value = '1';
         brResetBrId.value = activeLoan.br_id;
         if (confirmReset) confirmReset.checked = false;
-        if (typeof updateResetCalc === 'function') updateResetCalc();
+        updateResetCalc();
       } else {
         resetSection.style.display = 'none';
         if (resetCalcSection) resetCalcSection.style.display = 'none';
@@ -323,66 +337,55 @@ foreach ([1, 2] as $loan_type) {
   function updateResetCalc() {
     var bType = document.getElementById('br_type').value;
     if (!bType || !activeLoansData[bType]) return;
-    
+
     var activeLoan = activeLoansData[bType];
     var oldBal = parseFloat(activeLoan.remaining_principal || 0);
     var newAmtInput = (bType == '1') ? document.getElementById('amt_common') : document.getElementById('amt_emergency');
     var newAmt = parseFloat(newAmtInput.value || 0);
-    
-    var calcNewAmt = document.getElementById('calc_new_amt');
-    var calcOldBal = document.getElementById('calc_old_bal');
-    if(calcNewAmt) calcNewAmt.innerText = newAmt.toLocaleString('th-TH') + ' บาท';
-    if(calcOldBal) calcOldBal.innerText = oldBal.toLocaleString('th-TH') + ' บาท';
-    
+
+    document.getElementById('calc_new_amt').innerText = newAmt.toLocaleString('th-TH') + ' บาท';
+    document.getElementById('calc_old_bal').innerText = oldBal.toLocaleString('th-TH') + ' บาท';
+
     var recvAmt = newAmt - oldBal;
     var recvEl = document.getElementById('calc_receive_amt');
     var errEl = document.getElementById('calc_error');
     var confirmReset = document.getElementById('confirm_reset');
-    
+
     if (newAmt > 0 && newAmt <= oldBal) {
-      if(recvEl) {
-          recvEl.innerText = '0 บาท';
-          recvEl.className = 'text-danger';
-      }
-      if(errEl) errEl.style.display = 'block';
-      if(confirmReset) {
-          confirmReset.checked = false;
-          confirmReset.disabled = true;
-      }
+      recvEl.innerText = '0 บาท';
+      recvEl.className = 'text-danger';
+      errEl.style.display = 'block';
+      confirmReset.checked = false;
+      confirmReset.disabled = true;
     } else {
-      if(recvEl) {
-          recvEl.innerText = (recvAmt > 0 ? recvAmt : 0).toLocaleString('th-TH') + ' บาท';
-          recvEl.className = 'text-success';
-      }
-      if(errEl) errEl.style.display = 'none';
-      if(confirmReset) confirmReset.disabled = false;
+      recvEl.innerText = (recvAmt > 0 ? recvAmt : 0).toLocaleString('th-TH') + ' บาท';
+      recvEl.className = 'text-success';
+      errEl.style.display = 'none';
+      confirmReset.disabled = false;
     }
   }
 
   var amtComm = document.getElementById('amt_common');
   var amtEmer = document.getElementById('amt_emergency');
-  if (amtComm) { amtComm.addEventListener('input', updateResetCalc); }
-  if (amtEmer) { amtEmer.addEventListener('input', updateResetCalc); }
+  if (amtComm) amtComm.addEventListener('input', updateResetCalc);
+  if (amtEmer) amtEmer.addEventListener('input', updateResetCalc);
 
   var guarTypeEl = document.getElementById('guarantee_type');
   if (guarTypeEl) {
     guarTypeEl.onchange = function() {
-      var v = this.value;
-      var g = document.getElementById('guarantor_section');
-      g.style.display = v == '1' ? 'block' : 'none';
+      document.getElementById('guarantor_section').style.display = this.value == '1' ? 'block' : 'none';
     };
   }
 
   [1, 2].forEach(function(num) {
-    var prefix = 'guarantor_' + num;
-    var search = document.getElementById(prefix + '_search');
+    var otherNum = num === 1 ? 2 : 1;
+    var search = document.getElementById('guarantor_' + num + '_search');
     var drop = document.getElementById('guarantor' + num + 'Dropdown');
-    var nameEl = document.getElementById(prefix + '_name');
-    var idEl = document.getElementById(prefix + '_id');
+    var idEl = document.getElementById('guarantor_' + num + '_id');
+    var otherIdEl = document.getElementById('guarantor_' + otherNum + '_id');
     if (!search || !drop) return;
-    search.onfocus = function() { renderGuarantor(search.value, drop, nameEl, idEl, search); };
-    search.oninput = function() { renderGuarantor(search.value, drop, nameEl, idEl, search); };
-    // เพิ่ม mousedown event ที่ dropdown เพื่อป้องกันไม่ให้ input blur ก่อนที่จะ click
+    search.onfocus = function() { renderGuarantor(search.value, drop, idEl, search, otherIdEl ? otherIdEl.value : ''); };
+    search.oninput = function() { idEl.value = ''; renderGuarantor(search.value, drop, idEl, search, otherIdEl ? otherIdEl.value : ''); };
     drop.onmousedown = function(e) { e.preventDefault(); };
     search.onblur = function() { setTimeout(function() { drop.style.display = 'none'; }, 200); };
   });
@@ -390,27 +393,22 @@ foreach ([1, 2] as $loan_type) {
   var form = document.getElementById('formBorrow');
   if (form) {
     form.addEventListener('submit', function(e) {
-      // ถ้ามีสัญญาที่ต้องรีเซ็ท ต้องยืนยันก่อนส่งฟอร์ม
       var brIsResetVal = document.getElementById('br_is_reset').value;
+      var bType = document.getElementById('br_type').value;
+      var amount = (bType === '1')
+        ? parseFloat(document.getElementById('amt_common').value || '0')
+        : (bType === '2' ? parseFloat(document.getElementById('amt_emergency').value || '0') : 0);
+
       if (brIsResetVal == '1') {
         var confirmReset = document.getElementById('confirm_reset');
-        
-        var bType = document.getElementById('br_type').value;
         var activeLoan = activeLoansData[bType];
         var oldBal = activeLoan ? parseFloat(activeLoan.remaining_principal || 0) : 0;
-        var amount = 0;
-        if (bType === '1') {
-          amount = parseFloat(document.getElementById('amt_common').value || '0');
-        } else if (bType === '2') {
-          amount = parseFloat(document.getElementById('amt_emergency').value || '0');
-        }
 
         if (amount <= oldBal) {
           alert('ไม่สามารถบันทึกคำขอได้ เนื่องจากวงเงินที่กู้ใหม่ต้องมากกว่ายอดหนี้คงเหลือเดิม');
           e.preventDefault();
           return false;
         }
-
         if (!confirmReset || !confirmReset.checked) {
           alert('กรุณายืนยันการกู้เพิ่มก่อนดำเนินการต่อ\n(ติ๊กเครื่องหมายยืนยันในกล่องแจ้งเตือนสีแดง)');
           e.preventDefault();
@@ -419,14 +417,6 @@ foreach ([1, 2] as $loan_type) {
       }
 
       var gType = document.getElementById('guarantee_type').value;
-      var bType = document.getElementById('br_type').value;
-      var amount = 0;
-      if (bType === '1') {
-        amount = parseFloat(document.getElementById('amt_common').value || '0');
-      } else if (bType === '2') {
-        amount = parseFloat(document.getElementById('amt_emergency').value || '0');
-      }
-
       if (gType === '1') {
         var g1Id = document.getElementById('guarantor_1_id').value;
         var g2Id = document.getElementById('guarantor_2_id').value;
@@ -464,4 +454,4 @@ foreach ([1, 2] as $loan_type) {
 })();
 </script>
 
-<?php include('../includes/footer.php'); ?>
+<?php include(__DIR__ . '/../includes/footer.php'); ?>

@@ -1,0 +1,8 @@
+config/env.php
+uploads/*
+!uploads/.htaccess
+assets/images/*
+!assets/images/.htaccess
+*.log
+.DS_Store
+Thumbs.db
